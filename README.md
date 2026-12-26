@@ -7,10 +7,27 @@ No sidecar. No proxy. Application code never hardcodes provider URLs.
 ## Install
 
 ```bash
-pip install -e ".[dev]"
+pip install routeway
 ```
 
-Python 3.10+.
+Python 3.10+. Core stays `httpx` / `pydantic` / `pyyaml`. Framework and sink extras are optional:
+
+```bash
+pip install routeway[openai]        # OpenAI-shaped client (CrewAI, AutoGen, …)
+pip install routeway[langchain]
+pip install routeway[llamaindex]
+pip install routeway[pydantic-ai]
+pip install routeway[otel]          # OTLP traces
+pip install routeway[redis]         # Redis cache
+pip install routeway[postgres]      # Postgres trace sink
+pip install routeway[all]
+```
+
+Contributors:
+
+```bash
+pip install -e ".[dev]"
+```
 
 ## Quick start
 
@@ -193,6 +210,76 @@ routeway lb set least_latency
 routeway lb show
 ```
 
+## Observability and evals
+
+Traces are off until you add sinks. SQLite is the local default in `routeway.example.yaml`. Payload capture is off unless `capture_payloads: true`; prompts and answers are PII-redacted when captured. `on_trace=` is a Python callback sink.
+
+```yaml
+observability:
+  sinks: [sqlite]          # also stdout, otlp, postgres
+  capture_payloads: false
+  eval_sample_rate: 0.05   # async online scoring; 0 disables
+  sqlite:
+    path: .routeway/traces.db
+    retention_days: 30
+```
+
+Child spans cover input guardrails, cache, routing, and the provider attempt. `routeway[otel]` and `routeway[postgres]` are optional extras. `eval_sample_rate` writes scores back onto the same `request_id`.
+
+Offline replay is JSONL:
+
+```json
+{"id": "summary", "messages": [{"role": "user", "content": "Hi."}], "expect": {"not_empty": true}}
+```
+
+```bash
+routeway eval run evals.jsonl
+routeway usage
+```
+
+## Framework adapters
+
+Each adapter shares the same `Routeway` registry. `model="auto"` keeps smart routing; pass a registered alias to pin.
+
+```python
+from routeway.integrations.openai import RoutewayOpenAI
+
+client = RoutewayOpenAI(gateway=rw)
+completion = client.chat.completions.create(
+    model="auto",
+    messages=[{"role": "user", "content": "Extract customer name and issue type as JSON."}],
+    extra_body={"goal": "fastest", "max_cost_usd": 0.01},
+)
+```
+
+```python
+from routeway.integrations.langchain import RoutewayChatModel
+
+llm = RoutewayChatModel(gateway=rw, model="auto", goal="cheapest")
+result = await llm.ainvoke("Classify sentiment: The audio quality was crisp and helpful.")
+```
+
+```python
+from routeway.integrations.llamaindex import RoutewayLlamaLLM
+
+llm = RoutewayLlamaLLM(gateway=rw, model="auto", goal="cheapest")
+print(llm.complete("Summarise this ticket.").text)
+```
+
+```python
+from pydantic import BaseModel
+from routeway.integrations.pydantic_ai import RoutewayPydanticModel
+
+class CallInsight(BaseModel):
+    topic: str
+    escalate: bool
+
+model = RoutewayPydanticModel(gateway=rw, model="auto", goal="cheapest")
+# Pass to pydantic_ai.Agent(..., model=model, output_type=CallInsight)
+```
+
+CI runs ruff, mypy, and pytest on Python 3.10–3.13. Releases use GitHub Actions OIDC Trusted Publishing: TestPyPI on `v*-rc*` / `v*-test*` tags (or workflow dispatch), PyPI on clean `vX.Y.Z` tags.
+
 ## Streaming
 
 ```python
@@ -215,6 +302,8 @@ routeway check --offline
 routeway route test "Summarise this call in 3 bullets"
 routeway lb set least_latency
 routeway lb show
+routeway eval run evals.jsonl
+routeway usage
 ```
 
 `routeway models list` still works as an alias of `list`. Commands validate before writing; a failed `add` does not clobber `routeway.yaml`.

@@ -29,6 +29,16 @@ guardrails:
   output: [empty_or_refusal, json_schema, pii]
   redact_pii: true
 
+observability:
+  sinks: [sqlite]  # sqlite, stdout, otlp, postgres
+  capture_payloads: false
+  eval_sample_rate: 0.0
+  sqlite:
+    path: .routeway/traces.db
+    retention_days: 30
+  # otlp_endpoint: http://localhost:4318/v1/traces
+  # postgres_dsn_env: ROUTEWAY_POSTGRES_DSN
+
 fallback:
   enabled: true
   max_retries: 2

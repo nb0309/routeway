@@ -22,14 +22,17 @@ from routeway.decider import (
     parse_decision,
     trim_for_decider,
 )
+from routeway.evals import OnlineSampler
 from routeway.exceptions import (
     AllAttemptsFailed,
     BudgetExceeded,
     ConfigError,
     ProviderError,
+    RoutewayError,
 )
 from routeway.guardrails import OutputContext, make_pipeline
 from routeway.ledger import SpendLedger
+from routeway.observability import TraceEvent, TraceSession, make_sinks, maybe_payload
 from routeway.providers.factory import ProviderSet
 from routeway.registry import ModelRegistry
 from routeway.routing import (
@@ -77,6 +80,9 @@ class Routeway:
         redis_client: object | None = None,
         extra_guardrails: list[object] | None = None,
         decide: Callable[[list[Message]], Decision | None] | None = None,
+        on_trace: Callable[[dict[str, Any]], None] | None = None,
+        otlp_exporter: object | None = None,
+        postgres_connection: object | None = None,
     ) -> None:
         self._path = Path(path) if path is not None else None
         self._registry = ModelRegistry(config)
@@ -107,6 +113,19 @@ class Routeway:
             self._registry.config.guardrails, extra=self._extra_guardrails
         )
         self._decide = decide
+        self._on_trace = on_trace
+        self._otlp_exporter = otlp_exporter
+        self._postgres_connection = postgres_connection
+        self._sink = make_sinks(
+            self._registry.config.observability,
+            on_trace=on_trace,
+            otlp_exporter=otlp_exporter,
+            postgres_connection=postgres_connection,
+        )
+        self._sampler = OnlineSampler(
+            self._sink,
+            sample_rate=self._registry.config.observability.eval_sample_rate,
+        )
         self._watcher: ConfigWatcher | None = None
         if watch:
             if self._path is None:
@@ -225,6 +244,17 @@ class Routeway:
         else:
             self._instance_default = new.default_model
         self._guardrails = make_pipeline(new.guardrails, extra=self._extra_guardrails)
+        self._sampler.close()
+        self._sink.close()
+        self._sink = make_sinks(
+            new.observability,
+            on_trace=self._on_trace,
+            otlp_exporter=self._otlp_exporter,
+            postgres_connection=self._postgres_connection,
+        )
+        self._sampler = OnlineSampler(
+            self._sink, sample_rate=new.observability.eval_sample_rate
+        )
 
     def add_guardrail(self, rail: object) -> None:
         self._extra_guardrails.append(rail)
@@ -246,52 +276,64 @@ class Routeway:
         extra: dict[str, object] | None = None,
         schema: Any = None,
     ) -> Response:
-        parsed = self._guardrails.run_input(as_messages(list(messages)))
+        session = TraceSession()
+        parsed = as_messages(list(messages))
         tag_map = tags or {}
-        cached = self._lookup_cache(
-            parsed,
-            model=model,
-            goal=goal,
-            tags=tag_map,
-            response_format=response_format,
-            extra=extra,
-            schema=schema,
-        )
-        if cached is not None:
-            return cached
-        self._raise_if_hard_cap()
-        plan = self._plan(
-            parsed,
-            model=model,
-            goal=goal,
-            max_cost_usd=max_cost_usd,
-            allow_fallback=allow_fallback,
-            fallback=fallback,
-            response_format=response_format,
-            extra=extra,
-        )
-        request_id = str(uuid.uuid4())
-        result = self._run_sync_chain(
-            plan.chain,
-            parsed,
-            primary_reason=plan.reason,
-            request_id=request_id,
-            tags=tag_map,
-            extra=extra,
-            response_format=response_format,
-            schema=schema,
-        )
-        if plan.confidence is not None:
-            result = result.model_copy(update={"decider_confidence": plan.confidence})
-        return self._remember(
-            parsed,
-            result,
-            model=model,
-            goal=goal,
-            extra=extra,
-            response_format=response_format,
-            schema=schema,
-        )
+        try:
+            with session.span("input_guardrails"):
+                parsed = self._guardrails.run_input(parsed)
+            with session.span("cache"):
+                cached = self._lookup_cache(
+                    parsed,
+                    model=model,
+                    goal=goal,
+                    tags=tag_map,
+                    response_format=response_format,
+                    extra=extra,
+                    schema=schema,
+                )
+            if cached is not None:
+                self._record_trace(session, parsed, cached)
+                return cached
+            self._raise_if_hard_cap()
+            with session.span("routing"):
+                plan = self._plan(
+                    parsed,
+                    model=model,
+                    goal=goal,
+                    max_cost_usd=max_cost_usd,
+                    allow_fallback=allow_fallback,
+                    fallback=fallback,
+                    response_format=response_format,
+                    extra=extra,
+                )
+            with session.span("provider"):
+                result = self._run_sync_chain(
+                    plan.chain,
+                    parsed,
+                    primary_reason=plan.reason,
+                    request_id=session.request_id,
+                    tags=tag_map,
+                    extra=extra,
+                    response_format=response_format,
+                    schema=schema,
+                )
+            if plan.confidence is not None:
+                result = result.model_copy(update={"decider_confidence": plan.confidence})
+            remembered = self._remember(
+                parsed,
+                result,
+                model=model,
+                goal=goal,
+                extra=extra,
+                response_format=response_format,
+                schema=schema,
+            )
+            self._record_trace(session, parsed, remembered)
+            return remembered
+        except RoutewayError as exc:
+            self._record_trace(session, parsed, None, error=exc, tags=tag_map)
+            raise
 
     async def acomplete(
         self,
@@ -307,52 +349,64 @@ class Routeway:
         extra: dict[str, object] | None = None,
         schema: Any = None,
     ) -> Response:
-        parsed = self._guardrails.run_input(as_messages(list(messages)))
+        session = TraceSession()
+        parsed = as_messages(list(messages))
         tag_map = tags or {}
-        cached = self._lookup_cache(
-            parsed,
-            model=model,
-            goal=goal,
-            tags=tag_map,
-            response_format=response_format,
-            extra=extra,
-            schema=schema,
-        )
-        if cached is not None:
-            return cached
-        self._raise_if_hard_cap()
-        plan = self._plan(
-            parsed,
-            model=model,
-            goal=goal,
-            max_cost_usd=max_cost_usd,
-            allow_fallback=allow_fallback,
-            fallback=fallback,
-            response_format=response_format,
-            extra=extra,
-        )
-        request_id = str(uuid.uuid4())
-        result = await self._run_async_chain(
-            plan.chain,
-            parsed,
-            primary_reason=plan.reason,
-            request_id=request_id,
-            tags=tag_map,
-            extra=extra,
-            response_format=response_format,
-            schema=schema,
-        )
-        if plan.confidence is not None:
-            result = result.model_copy(update={"decider_confidence": plan.confidence})
-        return self._remember(
-            parsed,
-            result,
-            model=model,
-            goal=goal,
-            extra=extra,
-            response_format=response_format,
-            schema=schema,
-        )
+        try:
+            with session.span("input_guardrails"):
+                parsed = self._guardrails.run_input(parsed)
+            with session.span("cache"):
+                cached = self._lookup_cache(
+                    parsed,
+                    model=model,
+                    goal=goal,
+                    tags=tag_map,
+                    response_format=response_format,
+                    extra=extra,
+                    schema=schema,
+                )
+            if cached is not None:
+                self._record_trace(session, parsed, cached)
+                return cached
+            self._raise_if_hard_cap()
+            with session.span("routing"):
+                plan = self._plan(
+                    parsed,
+                    model=model,
+                    goal=goal,
+                    max_cost_usd=max_cost_usd,
+                    allow_fallback=allow_fallback,
+                    fallback=fallback,
+                    response_format=response_format,
+                    extra=extra,
+                )
+            with session.span("provider"):
+                result = await self._run_async_chain(
+                    plan.chain,
+                    parsed,
+                    primary_reason=plan.reason,
+                    request_id=session.request_id,
+                    tags=tag_map,
+                    extra=extra,
+                    response_format=response_format,
+                    schema=schema,
+                )
+            if plan.confidence is not None:
+                result = result.model_copy(update={"decider_confidence": plan.confidence})
+            remembered = self._remember(
+                parsed,
+                result,
+                model=model,
+                goal=goal,
+                extra=extra,
+                response_format=response_format,
+                schema=schema,
+            )
+            self._record_trace(session, parsed, remembered)
+            return remembered
+        except RoutewayError as exc:
+            self._record_trace(session, parsed, None, error=exc, tags=tag_map)
+            raise
 
     async def astream(
         self,
@@ -367,22 +421,31 @@ class Routeway:
         response_format: str | None = None,
         extra: dict[str, object] | None = None,
     ) -> AsyncIterator[StreamDelta]:
-        parsed = self._guardrails.run_input(as_messages(list(messages)))
+        session = TraceSession()
+        parsed = as_messages(list(messages))
         tag_map = tags or {}
+        pieces: list[str] = []
+        try:
+            with session.span("input_guardrails"):
+                parsed = self._guardrails.run_input(parsed)
+        except RoutewayError as exc:
+            self._record_trace(session, parsed, None, error=exc, tags=tag_map)
+            raise
         self._raise_if_hard_cap()
-        plan = self._plan(
-            parsed,
-            model=model,
-            goal=goal,
-            max_cost_usd=max_cost_usd,
-            allow_fallback=allow_fallback,
-            fallback=fallback,
-            response_format=response_format,
-            extra=extra,
-        )
+        with session.span("routing"):
+            plan = self._plan(
+                parsed,
+                model=model,
+                goal=goal,
+                max_cost_usd=max_cost_usd,
+                allow_fallback=allow_fallback,
+                fallback=fallback,
+                response_format=response_format,
+                extra=extra,
+            )
         reason = plan.reason
         chain = plan.chain
-        request_id = str(uuid.uuid4())
+        request_id = session.request_id
         attempts: list[Attempt] = []
         last_error: ProviderError | None = None
 
@@ -426,7 +489,7 @@ class Routeway:
                                     api_key_env=key,
                                 )
                             )
-                            yield StreamDelta(
+                            done = StreamDelta(
                                 text="",
                                 model_alias=spec.alias,
                                 provider_model=delta.provider_model,
@@ -437,8 +500,26 @@ class Routeway:
                                 route_reason=reason,
                                 attempts=attempts,
                             )
+                            self._record_trace(
+                                session,
+                                parsed,
+                                Response(
+                                    text="".join(pieces),
+                                    model_alias=spec.alias,
+                                    provider_model=delta.provider_model,
+                                    route_reason=reason,
+                                    request_id=request_id,
+                                    usage=delta.usage or Usage(),
+                                    cost_usd=cost,
+                                    attempts=attempts,
+                                    tags=tag_map,
+                                    decider_confidence=plan.confidence,
+                                ),
+                            )
+                            yield done
                         else:
                             yielded = True
+                            pieces.append(delta.text)
                             yield StreamDelta(
                                 text=delta.text,
                                 model_alias=spec.alias,
@@ -462,7 +543,9 @@ class Routeway:
                     )
                     if yielded or not should_continue_chain(exc, retry_on):
                         message = str(last_error) if last_error else "all candidates failed"
-                        raise AllAttemptsFailed(message, attempts=attempts) from exc
+                        failed = AllAttemptsFailed(message, attempts=attempts)
+                        self._record_trace(session, parsed, None, error=failed, tags=tag_map)
+                        raise failed from exc
                     if _retry_next_key(exc, key):
                         continue
                     break
@@ -470,7 +553,44 @@ class Routeway:
                     self._balancer.release(spec.alias, key)
 
         message = str(last_error) if last_error else "all candidates failed"
-        raise AllAttemptsFailed(message, attempts=attempts)
+        failed = AllAttemptsFailed(message, attempts=attempts)
+        self._record_trace(session, parsed, None, error=failed, tags=tag_map)
+        raise failed
+
+    def _record_trace(
+        self,
+        session: TraceSession,
+        messages: list[Message],
+        result: Response | None,
+        *,
+        error: BaseException | None = None,
+        tags: dict[str, str] | None = None,
+    ) -> None:
+        capture = self._registry.config.observability.capture_payloads
+        prompt = maybe_payload("\n".join(item.content for item in messages), capture=capture)
+        text = result.text if result is not None else None
+        event = TraceEvent(
+            request_id=result.request_id if result is not None else session.request_id,
+            model_alias=result.model_alias if result is not None else None,
+            provider_model=result.provider_model if result is not None else None,
+            route_reason=result.route_reason if result is not None else None,
+            cache_hit=bool(result.cache_hit) if result is not None else False,
+            decider_confidence=result.decider_confidence if result is not None else None,
+            input_tokens=result.usage.input_tokens if result is not None else None,
+            output_tokens=result.usage.output_tokens if result is not None else None,
+            cost_usd=result.cost_usd if result is not None else None,
+            latency_ms=session.elapsed_ms(),
+            error=str(error) if error is not None else None,
+            error_class=type(error).__name__ if error is not None else None,
+            tags=dict(result.tags if result is not None else tags or {}),
+            attempts=[item.model_dump() for item in (result.attempts if result else [])],
+            spans=list(session.spans),
+            prompt=prompt,
+            response=maybe_payload(text, capture=capture),
+        )
+        self._sink.emit(event)
+        if result is not None and not result.cache_hit and error is None:
+            self._sampler.maybe_sample(result)
 
     def _plan(
         self,
@@ -922,11 +1042,17 @@ class Routeway:
             return spec.timeout_ms / 1000.0
         return self._default_timeout
 
+    def flush_evals(self) -> None:
+        self._sampler.flush()
+
     def close(self) -> None:
         if self._watcher is not None:
             self._watcher.stop()
             self._watcher = None
         if not self._sync_closed:
+            self._sampler.flush()
+            self._sampler.close()
+            self._sink.close()
             self._sync_http.close()
             self._sync_closed = True
 

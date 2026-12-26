@@ -158,6 +158,24 @@ class GuardrailsConfig(BaseModel):
     redact_pii: bool = True
 
 
+class SqliteSinkConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = ".routeway/traces.db"
+    retention_days: int = 30
+
+
+class ObservabilityConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    sinks: list[str] = Field(default_factory=list)
+    capture_payloads: bool = False
+    sqlite: SqliteSinkConfig = Field(default_factory=SqliteSinkConfig)
+    otlp_endpoint: str | None = None
+    postgres_dsn_env: str = "ROUTEWAY_POSTGRES_DSN"
+    eval_sample_rate: float = 0.0
+
+
 class RoutewayConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -169,6 +187,7 @@ class RoutewayConfig(BaseModel):
     cache: CacheConfig = Field(default_factory=CacheConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
     models: dict[str, ModelSpec] = Field(default_factory=dict)
 
     @model_validator(mode="after")

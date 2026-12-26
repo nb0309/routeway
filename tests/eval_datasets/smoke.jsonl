@@ -1,0 +1,2 @@
+{"id": "hello", "messages": [{"role": "user", "content": "Say hi"}], "expect": {"not_empty": true}, "call": {"model": "llama-light"}}
+{"id": "json", "messages": [{"role": "user", "content": "Return JSON"}], "expect": {"json": true}, "call": {"model": "llama-light", "response_format": "json"}}

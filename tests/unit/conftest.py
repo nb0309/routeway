@@ -18,7 +18,14 @@ EXAMPLE = ROOT / "routeway.example.yaml"
 
 @pytest.fixture
 def example_config() -> RoutewayConfig:
-    return load_yaml(EXAMPLE)
+    config = load_yaml(EXAMPLE)
+    dumped = config.model_dump()
+    dumped["observability"] = {
+        "sinks": [],
+        "capture_payloads": False,
+        "eval_sample_rate": 0.0,
+    }
+    return RoutewayConfig.model_validate(dumped)
 
 
 @pytest.fixture

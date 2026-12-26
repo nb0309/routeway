@@ -183,6 +183,15 @@ def _build_parser() -> argparse.ArgumentParser:
     lb_show = lb_sub.add_parser("show", help="Show load-balancing settings")
     lb_show.add_argument("--config")
 
+    eval_p = sub.add_parser("eval", help="Offline eval replay")
+    eval_sub = eval_p.add_subparsers(dest="eval_cmd")
+    eval_run = eval_sub.add_parser("run", help="Replay a JSONL dataset")
+    eval_run.add_argument("dataset")
+    eval_run.add_argument("--config")
+
+    usage_p = sub.add_parser("usage", help="Show spend from the SQLite trace sink")
+    usage_p.add_argument("--config")
+
     return parser
 
 
@@ -212,6 +221,10 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return cmd_lb_set(args)
     if command == "lb" and getattr(args, "lb_cmd", None) == "show":
         return cmd_lb_show(args)
+    if command == "eval" and getattr(args, "eval_cmd", None) == "run":
+        return cmd_eval_run(args)
+    if command == "usage":
+        return cmd_usage(args)
     parser.print_help()
     return 1
 
@@ -437,6 +450,46 @@ def cmd_route_test(args: argparse.Namespace) -> int:
         print("skipped:")
         for alias, why in rejections.items():
             print(f"  {alias}: {why}")
+    return 0
+
+
+def cmd_eval_run(args: argparse.Namespace) -> int:
+    from routeway.evals import run_eval
+
+    path = _open_config(args)
+    rw = Routeway.from_file(path)
+    try:
+        results = run_eval(rw, args.dataset)
+    finally:
+        rw.close()
+    failed = 0
+    for item in results:
+        status = "PASS" if item.ok else "FAIL"
+        if not item.ok:
+            failed += 1
+        detail = item.error or ", ".join(f"{k}={v:.0f}" for k, v in item.scores.items())
+        print(f"{status:<4} {item.case_id}: {detail}")
+    print(f"{len(results) - failed}/{len(results)} passed")
+    return 1 if failed else 0
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    from routeway.observability.sinks import make_sinks, sqlite_sink_of
+
+    path = _open_config(args)
+    config = load_yaml(path)
+    sink = make_sinks(config.observability)
+    sqlite = sqlite_sink_of(sink)
+    if sqlite is None:
+        print("error: enable observability.sinks: [sqlite] to use routeway usage", file=sys.stderr)
+        sink.close()
+        return 1
+    snapshot = sqlite.query_usage()
+    sink.close()
+    print(f"total_usd: {snapshot['total_usd']:.6f}")
+    print(f"count: {snapshot['count']}")
+    for alias, row in snapshot["by_model"].items():
+        print(f"  {alias}: {row['cost_usd']:.6f} ({row['count']} calls)")
     return 0
 
 
