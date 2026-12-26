@@ -15,7 +15,7 @@ from routeway.types import Message
 def test_core_package_stays_framework_free() -> None:
     import routeway
 
-    assert routeway.__version__ == "0.1.0"
+    assert routeway.__version__ == "0.1.1"
     assert "openai" not in getattr(routeway, "__all__", ())
 
 
