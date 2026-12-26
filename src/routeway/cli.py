@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from routeway.config import (
     discover_path,
     load_dotenv,
     load_yaml,
+    render_yaml,
     save_yaml,
 )
 from routeway.exceptions import ConfigError, RoutewayError
@@ -92,8 +95,11 @@ _STARTER_ANTHROPIC: dict[str, Any] = {
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    tokens = list(argv) if argv is not None else sys.argv[1:]
+    if _should_launch_tui(tokens):
+        return launch_tui(tokens)
     parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(tokens)
     if not args.command:
         parser.print_help()
         return 1
@@ -105,6 +111,85 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
 
+def _should_launch_tui(tokens: list[str]) -> bool:
+    if tokens and tokens[0] == "tui":
+        return True
+    if tokens:
+        return False
+    return bool(sys.stdin.isatty() and sys.stdout.isatty())
+
+
+def _load_run_tui() -> Any:
+    from routeway.tui.app import run_tui
+
+    return run_tui
+
+
+def launch_tui(tokens: list[str]) -> int:
+    try:
+        run_tui = _load_run_tui()
+    except ImportError:
+        print(
+            "error: interactive CLI requires the tui extra\n  pip install routeway[tui]",
+            file=sys.stderr,
+        )
+        return 1
+
+    rest = tokens[1:] if tokens and tokens[0] == "tui" else tokens
+    tui_parser = argparse.ArgumentParser(prog="routeway tui")
+    tui_parser.add_argument("--config")
+    args = tui_parser.parse_args(rest)
+    config: Path | None = None
+    if args.config:
+        config = Path(args.config)
+        if not config.is_file():
+            print(f"error: Config not found: {config}", file=sys.stderr)
+            return 1
+    else:
+        load_dotenv()
+        config = discover_path()
+    exit_code = run_tui(config)
+    return exit_code if isinstance(exit_code, int) else 0
+
+
+def run_line(argv: Sequence[str], *, config: Path | None = None) -> tuple[int, str]:
+    """Run one CLI command and return ``(exit_code, captured stdout+stderr)``."""
+    tokens = list(argv)
+    if config is not None:
+        tokens = _inject_config(tokens, config)
+    parser = _build_parser()
+    out = io.StringIO()
+    err = io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        try:
+            args = parser.parse_args(tokens)
+        except SystemExit as exc:
+            code = exc.code
+            if code in (None, False):
+                return 0, _combine_streams(out, err)
+            return (code if isinstance(code, int) else 1), _combine_streams(out, err)
+        if not args.command or args.command == "tui":
+            parser.print_help()
+            return 1, _combine_streams(out, err)
+        load_dotenv()
+        try:
+            code = _dispatch(args, parser)
+        except RoutewayError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            code = 1
+    return code, _combine_streams(out, err)
+
+
+def _inject_config(argv: list[str], config: Path) -> list[str]:
+    if not argv or argv[0] == "init" or "--config" in argv:
+        return argv
+    return [*argv, "--config", str(config)]
+
+
+def _combine_streams(out: io.StringIO, err: io.StringIO) -> str:
+    return out.getvalue() + err.getvalue()
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="routeway",
@@ -112,15 +197,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
 
-    init_p = sub.add_parser("init", help="Create routeway.yaml")
+    init_p = sub.add_parser(
+        "init",
+        help="Create a config file (default: ./routeway.yaml)",
+    )
+    init_p.add_argument(
+        "path",
+        nargs="?",
+        help="File to create (default: ./routeway.yaml). Use a different name for a second config.",
+    )
     init_p.add_argument("--yes", action="store_true", help="Non-interactive")
     init_p.add_argument("--force", action="store_true", help="Overwrite existing file")
-    init_p.add_argument(
-        "--output",
-        default=CONFIG_FILENAME,
-        help="Path to write (default: ./routeway.yaml)",
-    )
-    init_p.add_argument("--config", help="Alias for --output")
+    init_p.add_argument("--output", help="Alias of PATH")
+    init_p.add_argument("--config", help="Alias of PATH")
 
     add_p = sub.add_parser("add", help="Add a model")
     add_p.add_argument("alias")
@@ -158,6 +247,17 @@ def _build_parser() -> argparse.ArgumentParser:
     list_p.add_argument("--enabled", action="store_true")
     list_p.add_argument("--config")
 
+    show_p = sub.add_parser(
+        "show",
+        help="Print the active config (resolved defaults included)",
+    )
+    show_p.add_argument("--config")
+    show_p.add_argument(
+        "--stored",
+        action="store_true",
+        help="Print only fields set in the file, omitting defaults",
+    )
+
     check_p = sub.add_parser("check", help="Validate config, keys, and optionally ping")
     check_p.add_argument("--offline", action="store_true")
     check_p.add_argument("--config")
@@ -192,6 +292,9 @@ def _build_parser() -> argparse.ArgumentParser:
     usage_p = sub.add_parser("usage", help="Show spend from the SQLite trace sink")
     usage_p.add_argument("--config")
 
+    tui_p = sub.add_parser("tui", help="Interactive slash-command session")
+    tui_p.add_argument("--config")
+
     return parser
 
 
@@ -213,6 +316,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return cmd_fallback(args)
     if command == "list" or (command == "models" and getattr(args, "models_cmd", None) == "list"):
         return cmd_list(args)
+    if command == "show":
+        return cmd_show(args)
     if command == "check":
         return cmd_check(args)
     if command == "route" and getattr(args, "route_cmd", None) == "test":
@@ -260,10 +365,17 @@ def _mutate(path: Path, mutator: Any) -> ModelRegistry:
     return registry
 
 
+def _init_dest(args: argparse.Namespace) -> Path:
+    explicit = (
+        getattr(args, "config", None)
+        or getattr(args, "output", None)
+        or getattr(args, "path", None)
+    )
+    return Path(explicit or CONFIG_FILENAME)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
-    dest = Path(args.output)
-    if getattr(args, "config", None):
-        dest = Path(args.config)
+    dest = _init_dest(args)
     if dest.exists() and not args.force:
         raise ConfigError(f"{dest} already exists (pass --force to overwrite)")
 
@@ -274,7 +386,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             print("Detected keys: " + ", ".join(sorted(keys)))
         else:
             print("No provider API keys detected in the environment or .env")
-        if not _confirm("Write starter routeway.yaml?", default=True):
+        if not _confirm(f"Write starter {dest}?", default=True):
             print("aborted")
             return 1
 
@@ -304,6 +416,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     dest.parent.mkdir(parents=True, exist_ok=True)
     save_yaml(dest, config)
     print(f"Wrote {dest} with {len(models)} model(s).")
+    if dest.name != CONFIG_FILENAME:
+        print(
+            f"This is not the default {CONFIG_FILENAME}. "
+            f"Point commands at it with `--config {dest}` or ROUTEWAY_CONFIG."
+        )
     if keys:
         print("Detected keys: " + ", ".join(sorted(keys)))
     else:
@@ -360,6 +477,15 @@ def cmd_fallback(args: argparse.Namespace) -> int:
     path = _open_config(args)
     _mutate(path, lambda registry: registry.set_fallback(args.alias, list(args.models)))
     print(f"fallback {args.alias} -> {', '.join(args.models)}")
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    path = _open_config(args)
+    config = load_yaml(path)
+    include_defaults = not bool(getattr(args, "stored", False))
+    print(f"# {path.resolve()}")
+    sys.stdout.write(render_yaml(config, include_defaults=include_defaults))
     return 0
 
 

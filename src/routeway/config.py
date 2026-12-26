@@ -69,8 +69,14 @@ def save_yaml(path: str | Path, config: RoutewayConfig) -> None:
         raise ConfigError(f"Cannot write {config_path}: {exc}") from exc
 
 
-def config_to_yaml_dict(config: RoutewayConfig) -> dict[str, Any]:
-    data = config.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+def config_to_yaml_dict(
+    config: RoutewayConfig, *, include_defaults: bool = False
+) -> dict[str, Any]:
+    data = config.model_dump(
+        mode="json",
+        exclude_none=True,
+        exclude_defaults=not include_defaults,
+    )
     models: dict[str, Any] = {}
     for alias, spec in (data.get("models") or {}).items():
         if isinstance(spec, dict):
@@ -79,6 +85,14 @@ def config_to_yaml_dict(config: RoutewayConfig) -> dict[str, Any]:
         models[alias] = spec
     data["models"] = models
     return data
+
+
+def render_yaml(config: RoutewayConfig, *, include_defaults: bool = False) -> str:
+    return yaml.safe_dump(
+        config_to_yaml_dict(config, include_defaults=include_defaults),
+        sort_keys=False,
+        allow_unicode=True,
+    )
 
 
 def parse_env_file(path: str | Path) -> dict[str, str]:

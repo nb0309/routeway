@@ -229,8 +229,37 @@ Unpriced models lose on `cheapest`. Missing tokens or prices yield `cost_usd=Non
 
 ## CLI
 
+One-shot commands still work. On a TTY, `routeway` with no arguments opens an interactive session (Claude-style boxed prompt and slash commands). That path needs the extra:
+
+```bash
+pip install routeway[tui]
+routeway
+routeway tui --config staging.yaml
+```
+
+| Slash | What it does |
+| --- | --- |
+| `/help` | Command palette |
+| `/show` `[--stored]` | Active config (defaults filled in) |
+| `/list` `[--enabled]` | Model table |
+| `/check` `[--offline]` | Validate YAML, keys, optional ping |
+| `/add` `/remove` `/enable` `/disable` | Registry |
+| `/use` `/fallback` | Default model and fallback chain |
+| `/route test "..."` | Dry-run routing |
+| `/lb show` `/lb set` | Load balancing |
+| `/usage` | SQLite spend |
+| `/init PATH` | Create another yaml (does not overwrite the default) |
+| `/config PATH` | Switch the file this session uses |
+| `/reload` | Re-read yaml from disk |
+| `/quit` | Exit |
+
+A second yaml is not auto-discovered. Point the session at it with `routeway tui --config staging.yaml` or `/config staging.yaml`.
+
 ```bash
 routeway init --yes
+routeway init staging.yaml --yes          # second file; does not overwrite routeway.yaml
+routeway show                             # dump the active config (defaults filled in)
+routeway show --config staging.yaml
 routeway add local-vllm openai/my-model --base-url http://localhost:8000/v1 --tier light
 routeway disable qwen-light
 routeway use auto
@@ -243,6 +272,8 @@ routeway lb set least_latency
 routeway eval run evals.jsonl
 routeway usage
 ```
+
+`init` writes `./routeway.yaml` unless you pass a path. Extra files are not auto-discovered — pass `--config path.yaml` or set `ROUTEWAY_CONFIG`. `show` prints the file in use, then the resolved YAML (`--stored` omits defaulted fields).
 
 Commands validate before writing; a failed `add` does not clobber `routeway.yaml`.
 
@@ -260,6 +291,7 @@ Offline evals are JSONL:
 | `routeway[langchain]` | `RoutewayChatModel` |
 | `routeway[llamaindex]` | `RoutewayLlamaLLM` |
 | `routeway[pydantic-ai]` | `RoutewayPydanticModel` |
+| `routeway[tui]` | Interactive `routeway` / `routeway tui` session |
 | `routeway[redis]` | Redis cache |
 | `routeway[otel]` | OTLP traces |
 | `routeway[postgres]` | Postgres trace sink |

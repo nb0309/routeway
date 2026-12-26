@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import httpx
 import pytest
 
-from routeway.cli import main, run_check
+from routeway.cli import main, run_check, run_line
 from routeway.config import load_yaml
 from routeway.types import RoutewayConfig
 
@@ -28,6 +29,41 @@ def test_init_yes_no_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     config = load_yaml(dest)
     assert config.default_model == "auto"
     assert config.models == {}
+
+
+def test_show_prints_path_and_resolved_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clear_keys(monkeypatch)
+    dest = tmp_path / "routeway.yaml"
+    dest.write_text("default_model: auto\nmodels: {}\n", encoding="utf-8")
+    assert main(["show", "--config", str(dest)]) == 0
+    out = capsys.readouterr().out
+    assert str(dest.resolve()) in out
+    assert "default_model: auto" in out
+    assert "cache:" in out
+    assert "guardrails:" in out
+    assert "load_balancing:" in out
+
+
+def test_init_second_file_leaves_default_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    default = tmp_path / "routeway.yaml"
+    original = "default_model: auto\nmodels: {}\n"
+    default.write_text(original, encoding="utf-8")
+    other = tmp_path / "staging.yaml"
+    assert main(["init", "--yes", str(other)]) == 0
+    assert default.read_text(encoding="utf-8") == original
+    assert other.is_file()
+    out = capsys.readouterr().out
+    assert "staging.yaml" in out
+    assert "--config" in out
+    assert main(["show", "--config", str(other)]) == 0
+    shown = capsys.readouterr().out
+    assert str(other.resolve()) in shown
 
 
 def test_init_refuses_existing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -208,3 +244,82 @@ def test_lb_set_unknown_does_not_write(
     assert main(["lb", "set", "magic_beans", "--config", str(dest)]) == 1
     assert dest.read_text(encoding="utf-8") == original
     assert load_yaml(dest).load_balancing.strategy == "weighted_round_robin"
+
+
+def test_run_line_show_includes_path_and_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_keys(monkeypatch)
+    dest = tmp_path / "routeway.yaml"
+    dest.write_text("default_model: auto\nmodels: {}\n", encoding="utf-8")
+    code, text = run_line(["show"], config=dest)
+    assert code == 0
+    assert str(dest.resolve()) in text
+    assert "default_model: auto" in text
+    assert "cache:" in text
+
+
+def test_run_line_injects_config_and_skips_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clear_keys(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "routeway.yaml").write_text(
+        "default_model: auto\nmodels:\n  from-default:\n    target: openai/a\n    base_url: http://x/v1\n",
+        encoding="utf-8",
+    )
+    other = tmp_path / "staging.yaml"
+    other.write_text(
+        "default_model: auto\nmodels:\n  only-staging:\n    target: openai/b\n    base_url: http://x/v1\n",
+        encoding="utf-8",
+    )
+    code, text = run_line(["list"], config=other)
+    assert code == 0
+    assert "only-staging" in text
+    assert "from-default" not in text
+
+
+def test_main_empty_nontty_prints_help(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    assert main([]) == 1
+    out = capsys.readouterr().out
+    assert "init" in out
+    assert "tui" in out
+
+
+def test_main_empty_tty_launches_tui(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("routeway.cli.launch_tui", lambda tokens: 0)
+    assert main([]) == 0
+
+
+def test_tui_missing_extra_message(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom() -> None:
+        raise ImportError("textual")
+
+    monkeypatch.setattr("routeway.cli._load_run_tui", boom)
+    assert main(["tui"]) == 1
+    err = capsys.readouterr().err
+    assert "pip install routeway[tui]" in err
+
+
+def test_tui_passes_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dest = tmp_path / "routeway.yaml"
+    dest.write_text("default_model: auto\nmodels: {}\n", encoding="utf-8")
+    seen: dict[str, Path | None] = {}
+
+    def fake_run(config: Path | None) -> int:
+        seen["config"] = config
+        return 0
+
+    monkeypatch.setattr("routeway.cli._load_run_tui", lambda: fake_run)
+    assert main(["tui", "--config", str(dest)]) == 0
+    assert seen["config"] == dest

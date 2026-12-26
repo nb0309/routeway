@@ -36,8 +36,9 @@ openai = ["openai>=1.40"]
 langchain = ["langchain-core>=0.3"]
 llamaindex = ["llama-index-core>=0.11"]
 pydantic-ai = ["pydantic-ai>=0.1"]
+tui = ["textual>=2.0"]
 all = [
-    "routeway[redis,otel,postgres,openai,langchain,llamaindex,pydantic-ai]",
+    "routeway[redis,otel,postgres,openai,langchain,llamaindex,pydantic-ai,tui]",
 ]
 dev = [
     "pytest>=8.0",
@@ -45,6 +46,7 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.10",
     "types-PyYAML>=6.0",
+    "textual>=2.0",
 ]
 
 [project.scripts]
@@ -92,9 +94,15 @@ module = [
     "opentelemetry.*",
     "psycopg",
     "psycopg.*",
+    "textual",
+    "textual.*",
 ]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["routeway.integrations.*"]
+warn_unused_ignores = false
+
+[[tool.mypy.overrides]]
+module = ["routeway.tui.*"]
 warn_unused_ignores = false
