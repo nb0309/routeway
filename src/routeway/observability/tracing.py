@@ -37,6 +37,10 @@ class TraceEvent:
     prompt: str | None = None
     response: str | None = None
     eval_scores: dict[str, float] | None = None
+    decider_cost_usd: float | None = None
+    decider_input_tokens: int | None = None
+    decider_output_tokens: int | None = None
+    decider_model: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +65,10 @@ class TraceEvent:
             "prompt": self.prompt,
             "response": self.response,
             "eval_scores": self.eval_scores,
+            "decider_cost_usd": self.decider_cost_usd,
+            "decider_input_tokens": self.decider_input_tokens,
+            "decider_output_tokens": self.decider_output_tokens,
+            "decider_model": self.decider_model,
         }
 
 

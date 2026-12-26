@@ -37,7 +37,7 @@ class _CompletionResponse:
         return self.text
 
 
-class RoutewayLlamaLLM(_LIBase):  # type: ignore[misc]
+class RoutewayLlamaLLM(_LIBase):  # type: ignore[misc, unused-ignore]
     """LlamaIndex LLM that shares the Routeway registry, routing, and fallbacks."""
 
     gateway: Routeway

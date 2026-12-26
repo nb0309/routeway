@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 from routeway.exceptions import ProviderError
-from routeway.types import ChatResult, Message, ModelSpec, StreamDelta, Usage
+from routeway.types import ChatResult, Message, ModelSpec, StreamDelta, ToolCall, Usage
 
 DEFAULT_BASE_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
@@ -68,7 +68,7 @@ def _payload(
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": spec.model_id,
-        "messages": [{"role": m.role, "content": m.content} for m in messages],
+        "messages": [_message_payload(m) for m in messages],
     }
     if stream:
         body["stream"] = True
@@ -96,14 +96,58 @@ def parse_chat_response(data: Mapping[str, Any]) -> ChatResult:
         raise ProviderError("empty content: no choices", retryable=True, kind="empty_response")
     message = choices[0].get("message") or {}
     text = message.get("content") or ""
-    if not str(text).strip():
+    tool_calls = parse_tool_calls(message.get("tool_calls"))
+    if not str(text).strip() and not tool_calls:
         raise ProviderError("empty content", retryable=True, kind="empty_response")
     return ChatResult(
         text=str(text),
         provider_model=data.get("model"),
         usage=parse_usage(data.get("usage")),
         raw=dict(data),
+        tool_calls=tool_calls,
     )
+
+
+def parse_tool_calls(raw: object) -> list[ToolCall]:
+    if not isinstance(raw, list):
+        return []
+    out: list[ToolCall] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+        name = item.get("name") or (function.get("name") if isinstance(function, Mapping) else "")
+        arguments = item.get("arguments")
+        if arguments is None and isinstance(function, Mapping):
+            arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {})
+        if not name:
+            continue
+        out.append(
+            ToolCall(id=str(item.get("id") or ""), name=str(name), arguments=arguments)
+        )
+    return out
+
+
+def _message_payload(message: Message) -> dict[str, Any]:
+    body: dict[str, Any] = {"role": message.role, "content": message.content or None}
+    if message.tool_calls:
+        body["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }
+            for call in message.tool_calls
+        ]
+    if message.tool_call_id:
+        body["tool_call_id"] = message.tool_call_id
+    if message.name:
+        body["name"] = message.name
+    if body["content"] is None and not message.tool_calls:
+        body["content"] = ""
+    return body
 
 
 def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
@@ -257,6 +301,7 @@ class OpenAICompatProvider:
 
     async def _iter_sse_async(self, response: httpx.Response) -> AsyncIterator[StreamDelta]:
         pieces: list[str] = []
+        tool_calls: list[ToolCall] = []
         usage = Usage()
         provider_model: str | None = None
         async for line in response.aiter_lines():
@@ -269,17 +314,20 @@ class OpenAICompatProvider:
                 provider_model = event.model
             if event.usage is not None:
                 usage = event.usage
+            if event.tool_calls:
+                tool_calls = event.tool_calls
             if event.text:
                 pieces.append(event.text)
                 yield StreamDelta(text=event.text, provider_model=provider_model)
         text = "".join(pieces)
-        if not text.strip():
+        if not text.strip() and not tool_calls:
             raise ProviderError("empty content", retryable=True, kind="empty_response")
         yield StreamDelta(
             text="",
             provider_model=provider_model,
             usage=usage,
             done=True,
+            tool_calls=tool_calls,
         )
 
 
@@ -289,6 +337,7 @@ class _SseEvent:
     model: str | None = None
     usage: Usage | None = None
     done: bool = False
+    tool_calls: list[ToolCall] | None = None
 
 
 def _parse_sse_line(line: str) -> _SseEvent | None:
@@ -307,20 +356,27 @@ def _parse_sse_line(line: str) -> _SseEvent | None:
         return None
     choices = data.get("choices") or []
     delta_text = ""
+    tool_calls: list[ToolCall] | None = None
     if choices:
-        delta = choices[0].get("delta") or {}
+        choice = choices[0]
+        delta = choice.get("delta") or {}
         content = delta.get("content")
         if content:
             delta_text = str(content)
+        raw_calls = delta.get("tool_calls") or choice.get("message", {}).get("tool_calls")
+        parsed_calls = parse_tool_calls(raw_calls)
+        if parsed_calls:
+            tool_calls = parsed_calls
     raw_model = data.get("model")
     model = str(raw_model) if raw_model is not None else None
     usage = parse_usage(data["usage"]) if data.get("usage") else None
-    return _SseEvent(text=delta_text, model=model, usage=usage)
+    return _SseEvent(text=delta_text, model=model, usage=usage, tool_calls=tool_calls)
 
 
 def iter_sse_lines(lines: Iterator[str]) -> Iterator[StreamDelta]:
     """Test helper that replays already-split SSE lines."""
     pieces: list[str] = []
+    tool_calls: list[ToolCall] = []
     usage = Usage()
     provider_model: str | None = None
     for line in lines:
@@ -333,9 +389,13 @@ def iter_sse_lines(lines: Iterator[str]) -> Iterator[StreamDelta]:
             provider_model = event.model
         if event.usage is not None:
             usage = event.usage
+        if event.tool_calls:
+            tool_calls = event.tool_calls
         if event.text:
             pieces.append(event.text)
             yield StreamDelta(text=event.text, provider_model=provider_model)
-    if not "".join(pieces).strip():
+    if not "".join(pieces).strip() and not tool_calls:
         raise ProviderError("empty content", retryable=True, kind="empty_response")
-    yield StreamDelta(text="", provider_model=provider_model, usage=usage, done=True)
+    yield StreamDelta(
+        text="", provider_model=provider_model, usage=usage, done=True, tool_calls=tool_calls
+    )

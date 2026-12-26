@@ -192,7 +192,7 @@ class OtlpSink:
             self._provider.add_span_processor(SimpleSpanProcessor(exporter))  # type: ignore[arg-type]
         elif endpoint:
             try:
-                from opentelemetry.exporter.otlp.proto.http.trace_exporter import (  # type: ignore[import-not-found]
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
                     OTLPSpanExporter,
                 )
             except ImportError as exc:
@@ -318,15 +318,24 @@ class FanoutSink:
 
     def emit(self, event: TraceEvent) -> None:
         for sink in self._sinks:
-            sink.emit(event)
+            try:
+                sink.emit(event)
+            except Exception:
+                continue
 
     def update_eval(self, request_id: str, scores: dict[str, float]) -> None:
         for sink in self._sinks:
-            sink.update_eval(request_id, scores)
+            try:
+                sink.update_eval(request_id, scores)
+            except Exception:
+                continue
 
     def close(self) -> None:
         for sink in self._sinks:
-            sink.close()
+            try:
+                sink.close()
+            except Exception:
+                continue
 
 
 class NullSink:

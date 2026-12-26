@@ -35,7 +35,7 @@ def match_fast_path(
 ) -> FastPath | None:
     del messages
     if has_tools(extra):
-        return FastPath(reason="rule:tools")
+        return FastPath(reason="rule:tools", tier=ModelTier.HEAVY)
     if candidates and not any(spec.tier is ModelTier.LIGHT for spec in candidates):
         return FastPath(reason="rule:context", tier=ModelTier.HEAVY)
     return None

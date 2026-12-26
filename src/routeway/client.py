@@ -27,6 +27,7 @@ from routeway.exceptions import (
     AllAttemptsFailed,
     BudgetExceeded,
     ConfigError,
+    NoCandidateError,
     ProviderError,
     RoutewayError,
 )
@@ -105,6 +106,7 @@ class Routeway:
         self._providers = ProviderSet(self._async_http, self._sync_http)
         self._balancer = Balancer()
         self._circuit = CircuitBreaker()
+        self._redis_client = redis_client
         self._cache: Cache = make_cache(self._registry.config.cache, redis_client=redis_client)
         self._ledger = SpendLedger()
         self._on_budget = on_budget
@@ -244,6 +246,7 @@ class Routeway:
         else:
             self._instance_default = new.default_model
         self._guardrails = make_pipeline(new.guardrails, extra=self._extra_guardrails)
+        self._cache = make_cache(new.cache, redis_client=self._redis_client)
         self._sampler.close()
         self._sink.close()
         self._sink = make_sinks(
@@ -264,7 +267,7 @@ class Routeway:
 
     def complete(
         self,
-        messages: Sequence[Message | dict[str, str]],
+        messages: Sequence[Message | dict[str, Any]],
         *,
         model: str | None = None,
         goal: Goal | None = None,
@@ -275,6 +278,7 @@ class Routeway:
         response_format: str | None = None,
         extra: dict[str, object] | None = None,
         schema: Any = None,
+        cache: bool | None = None,
     ) -> Response:
         session = TraceSession()
         parsed = as_messages(list(messages))
@@ -291,6 +295,9 @@ class Routeway:
                     response_format=response_format,
                     extra=extra,
                     schema=schema,
+                    allow_fallback=allow_fallback,
+                    fallback=fallback,
+                    cache=cache,
                 )
             if cached is not None:
                 self._record_trace(session, parsed, cached)
@@ -307,6 +314,7 @@ class Routeway:
                     response_format=response_format,
                     extra=extra,
                 )
+            self._charge_decider(plan, tag_map)
             with session.span("provider"):
                 result = self._run_sync_chain(
                     plan.chain,
@@ -328,8 +336,11 @@ class Routeway:
                 extra=extra,
                 response_format=response_format,
                 schema=schema,
+                allow_fallback=allow_fallback,
+                fallback=fallback,
+                cache=cache,
             )
-            self._record_trace(session, parsed, remembered)
+            self._record_trace(session, parsed, remembered, plan=plan)
             return remembered
         except RoutewayError as exc:
             self._record_trace(session, parsed, None, error=exc, tags=tag_map)
@@ -337,7 +348,7 @@ class Routeway:
 
     async def acomplete(
         self,
-        messages: Sequence[Message | dict[str, str]],
+        messages: Sequence[Message | dict[str, Any]],
         *,
         model: str | None = None,
         goal: Goal | None = None,
@@ -348,6 +359,7 @@ class Routeway:
         response_format: str | None = None,
         extra: dict[str, object] | None = None,
         schema: Any = None,
+        cache: bool | None = None,
     ) -> Response:
         session = TraceSession()
         parsed = as_messages(list(messages))
@@ -364,13 +376,16 @@ class Routeway:
                     response_format=response_format,
                     extra=extra,
                     schema=schema,
+                    allow_fallback=allow_fallback,
+                    fallback=fallback,
+                    cache=cache,
                 )
             if cached is not None:
                 self._record_trace(session, parsed, cached)
                 return cached
             self._raise_if_hard_cap()
             with session.span("routing"):
-                plan = self._plan(
+                plan = await self._aplan(
                     parsed,
                     model=model,
                     goal=goal,
@@ -380,6 +395,7 @@ class Routeway:
                     response_format=response_format,
                     extra=extra,
                 )
+            self._charge_decider(plan, tag_map)
             with session.span("provider"):
                 result = await self._run_async_chain(
                     plan.chain,
@@ -401,8 +417,11 @@ class Routeway:
                 extra=extra,
                 response_format=response_format,
                 schema=schema,
+                allow_fallback=allow_fallback,
+                fallback=fallback,
+                cache=cache,
             )
-            self._record_trace(session, parsed, remembered)
+            self._record_trace(session, parsed, remembered, plan=plan)
             return remembered
         except RoutewayError as exc:
             self._record_trace(session, parsed, None, error=exc, tags=tag_map)
@@ -410,7 +429,7 @@ class Routeway:
 
     async def astream(
         self,
-        messages: Sequence[Message | dict[str, str]],
+        messages: Sequence[Message | dict[str, Any]],
         *,
         model: str | None = None,
         goal: Goal | None = None,
@@ -433,7 +452,7 @@ class Routeway:
             raise
         self._raise_if_hard_cap()
         with session.span("routing"):
-            plan = self._plan(
+            plan = await self._aplan(
                 parsed,
                 model=model,
                 goal=goal,
@@ -443,6 +462,7 @@ class Routeway:
                 response_format=response_format,
                 extra=extra,
             )
+        self._charge_decider(plan, tag_map)
         reason = plan.reason
         chain = plan.chain
         request_id = session.request_id
@@ -450,111 +470,173 @@ class Routeway:
         last_error: ProviderError | None = None
 
         retry_on = self._registry.config.fallback.retry_on
+        call_extra = self._provider_extra(extra, response_format)
         for index, spec in enumerate(chain):
             if not self._acquire_circuit(spec, chain[index:]):
                 attempts.append(_circuit_open_attempt(spec))
                 continue
             tried_keys: set[str] = set()
-            while True:
-                bound, key = self._bind_key(spec, tried_keys)
-                if bound is None:
-                    attempts.append(_exhausted_attempt(spec))
-                    break
-                if key is not None:
-                    tried_keys.add(key)
-                yielded = False
-                started = time.perf_counter()
-                self._balancer.acquire(spec.alias, key)
-                try:
-                    async for delta in self._providers.for_spec(bound).astream(
-                        bound,
-                        parsed,
-                        timeout=self._timeout(bound),
-                        extra=extra,
-                    ):
-                        if delta.done:
-                            latency = (time.perf_counter() - started) * 1000
-                            self._balancer.note_latency(spec.alias, key, latency)
-                            self._circuit.note_success(spec.alias)
-                            cost = _cost(spec, delta.usage)
-                            self._ledger.record(cost, tags=tag_map, model_alias=spec.alias)
-                            attempts.append(
-                                Attempt(
+            try:
+                while True:
+                    bound, key = self._bind_key(spec, tried_keys)
+                    if bound is None:
+                        attempts.append(_exhausted_attempt(spec))
+                        break
+                    if key is not None:
+                        tried_keys.add(key)
+                    yielded = False
+                    started = time.perf_counter()
+                    self._balancer.acquire(spec.alias, key)
+                    try:
+                        async for delta in self._providers.for_spec(bound).astream(
+                            bound,
+                            parsed,
+                            timeout=self._timeout(bound),
+                            extra=call_extra,
+                        ):
+                            if delta.done:
+                                assembled = "".join(pieces)
+                                ctx = OutputContext(
+                                    response_format=response_format,
+                                    schema=None,
+                                    tool_calls=list(delta.tool_calls),
+                                )
+                                try:
+                                    assembled = self._guardrails.run_output(assembled, ctx)
+                                except ProviderError as weak:
+                                    if yielded:
+                                        last_error = weak
+                                        self._record_failure(spec, key, weak)
+                                        failed = AllAttemptsFailed(
+                                            str(weak), attempts=attempts
+                                        )
+                                        self._record_trace(
+                                            session,
+                                            parsed,
+                                            None,
+                                            error=failed,
+                                            tags=tag_map,
+                                            plan=plan,
+                                        )
+                                        raise failed from weak
+                                    last_error = weak
+                                    self._record_failure(spec, key, weak)
+                                    attempts.append(
+                                        _error_attempt(
+                                            spec,
+                                            weak,
+                                            key,
+                                            (time.perf_counter() - started) * 1000,
+                                        )
+                                    )
+                                    if not should_continue_chain(weak, retry_on):
+                                        failed = AllAttemptsFailed(
+                                            str(weak), attempts=attempts
+                                        )
+                                        self._record_trace(
+                                            session,
+                                            parsed,
+                                            None,
+                                            error=failed,
+                                            tags=tag_map,
+                                            plan=plan,
+                                        )
+                                        raise failed from weak
+                                    break
+                                latency = (time.perf_counter() - started) * 1000
+                                self._balancer.note_latency(spec.alias, key, latency)
+                                self._circuit.note_success(spec.alias)
+                                cost = _cost(spec, delta.usage)
+                                if cost:
+                                    self._ledger.record(
+                                        cost, tags=tag_map, model_alias=spec.alias
+                                    )
+                                attempts.append(
+                                    Attempt(
+                                        model_alias=spec.alias,
+                                        provider_model=delta.provider_model,
+                                        success=True,
+                                        latency_ms=latency,
+                                        usage=delta.usage,
+                                        cost_usd=cost,
+                                        api_key_env=key,
+                                    )
+                                )
+                                done = StreamDelta(
+                                    text="",
                                     model_alias=spec.alias,
                                     provider_model=delta.provider_model,
-                                    success=True,
-                                    latency_ms=latency,
+                                    request_id=request_id,
                                     usage=delta.usage,
                                     cost_usd=cost,
-                                    api_key_env=key,
+                                    done=True,
+                                    route_reason=reason,
+                                    attempts=attempts,
+                                    tool_calls=delta.tool_calls,
                                 )
-                            )
-                            done = StreamDelta(
-                                text="",
-                                model_alias=spec.alias,
-                                provider_model=delta.provider_model,
-                                request_id=request_id,
-                                usage=delta.usage,
-                                cost_usd=cost,
-                                done=True,
-                                route_reason=reason,
-                                attempts=attempts,
-                            )
-                            self._record_trace(
-                                session,
-                                parsed,
-                                Response(
-                                    text="".join(pieces),
+                                self._record_trace(
+                                    session,
+                                    parsed,
+                                    Response(
+                                        text=assembled,
+                                        model_alias=spec.alias,
+                                        provider_model=delta.provider_model,
+                                        route_reason=reason,
+                                        request_id=request_id,
+                                        usage=delta.usage or Usage(),
+                                        cost_usd=cost,
+                                        attempts=attempts,
+                                        tags=tag_map,
+                                        decider_confidence=plan.confidence,
+                                        tool_calls=delta.tool_calls,
+                                        parsed=ctx.parsed,
+                                    ),
+                                    plan=plan,
+                                )
+                                yield done
+                            else:
+                                yielded = True
+                                pieces.append(delta.text)
+                                yield StreamDelta(
+                                    text=delta.text,
                                     model_alias=spec.alias,
                                     provider_model=delta.provider_model,
-                                    route_reason=reason,
                                     request_id=request_id,
-                                    usage=delta.usage or Usage(),
-                                    cost_usd=cost,
-                                    attempts=attempts,
-                                    tags=tag_map,
-                                    decider_confidence=plan.confidence,
-                                ),
-                            )
-                            yield done
+                                    route_reason=reason,
+                                )
                         else:
-                            yielded = True
-                            pieces.append(delta.text)
-                            yield StreamDelta(
-                                text=delta.text,
+                            return
+                    except ProviderError as exc:
+                        last_error = exc
+                        self._record_failure(spec, key, exc)
+                        attempts.append(
+                            Attempt(
                                 model_alias=spec.alias,
-                                provider_model=delta.provider_model,
-                                request_id=request_id,
-                                route_reason=reason,
+                                success=False,
+                                error=str(exc),
+                                status_code=exc.status_code,
+                                latency_ms=(time.perf_counter() - started) * 1000,
+                                api_key_env=key,
                             )
-                    return
-                except ProviderError as exc:
-                    last_error = exc
-                    self._record_failure(spec, key, exc)
-                    attempts.append(
-                        Attempt(
-                            model_alias=spec.alias,
-                            success=False,
-                            error=str(exc),
-                            status_code=exc.status_code,
-                            latency_ms=(time.perf_counter() - started) * 1000,
-                            api_key_env=key,
                         )
-                    )
-                    if yielded or not should_continue_chain(exc, retry_on):
-                        message = str(last_error) if last_error else "all candidates failed"
-                        failed = AllAttemptsFailed(message, attempts=attempts)
-                        self._record_trace(session, parsed, None, error=failed, tags=tag_map)
-                        raise failed from exc
-                    if _retry_next_key(exc, key):
-                        continue
-                    break
-                finally:
-                    self._balancer.release(spec.alias, key)
+                        if yielded or not should_continue_chain(exc, retry_on):
+                            message = str(last_error) if last_error else "all candidates failed"
+                            failed = AllAttemptsFailed(message, attempts=attempts)
+                            self._record_trace(
+                                session, parsed, None, error=failed, tags=tag_map, plan=plan
+                            )
+                            raise failed from exc
+                        if _retry_next_key(exc, key):
+                            continue
+                        break
+                    finally:
+                        self._balancer.release(spec.alias, key)
+            finally:
+                self._circuit.release_probe(spec.alias)
 
         message = str(last_error) if last_error else "all candidates failed"
         failed = AllAttemptsFailed(message, attempts=attempts)
-        self._record_trace(session, parsed, None, error=failed, tags=tag_map)
+        self._record_trace(session, parsed, None, error=failed, tags=tag_map, plan=plan)
         raise failed
 
     def _record_trace(
@@ -565,10 +647,18 @@ class Routeway:
         *,
         error: BaseException | None = None,
         tags: dict[str, str] | None = None,
+        plan: RoutePlan | None = None,
     ) -> None:
         capture = self._registry.config.observability.capture_payloads
         prompt = maybe_payload("\n".join(item.content for item in messages), capture=capture)
         text = result.text if result is not None else None
+        if result is not None:
+            recorded = result.attempts
+        elif isinstance(error, AllAttemptsFailed):
+            recorded = error.attempts
+        else:
+            recorded = []
+        decider = plan.decider if plan is not None else None
         event = TraceEvent(
             request_id=result.request_id if result is not None else session.request_id,
             model_alias=result.model_alias if result is not None else None,
@@ -583,14 +673,28 @@ class Routeway:
             error=str(error) if error is not None else None,
             error_class=type(error).__name__ if error is not None else None,
             tags=dict(result.tags if result is not None else tags or {}),
-            attempts=[item.model_dump() for item in (result.attempts if result else [])],
+            attempts=[item.model_dump() for item in recorded],
             spans=list(session.spans),
             prompt=prompt,
             response=maybe_payload(text, capture=capture),
+            decider_cost_usd=decider.cost_usd if decider is not None else None,
+            decider_input_tokens=(
+                decider.usage.input_tokens if decider is not None and decider.usage else None
+            ),
+            decider_output_tokens=(
+                decider.usage.output_tokens if decider is not None and decider.usage else None
+            ),
+            decider_model=decider.model_alias if decider is not None else None,
         )
-        self._sink.emit(event)
+        try:
+            self._sink.emit(event)
+        except Exception:
+            pass
         if result is not None and not result.cache_hit and error is None:
-            self._sampler.maybe_sample(result)
+            try:
+                self._sampler.maybe_sample(result)
+            except Exception:
+                pass
 
     def _plan(
         self,
@@ -604,9 +708,101 @@ class Routeway:
         fallback: list[str] | None = None,
         extra: dict[str, object] | None = None,
     ) -> RoutePlan:
+        resolved, _reason = resolve_override(model, self._instance_default)
+        decision = None
+        if resolved == "auto" and not self._fast_path_skips_decider(
+            messages,
+            extra=extra,
+            goal=goal,
+            max_cost_usd=max_cost_usd,
+            response_format=response_format,
+        ):
+            decision = self._decide_sync(messages)
+        return self._finish_plan(
+            messages,
+            model=model,
+            goal=goal,
+            max_cost_usd=max_cost_usd,
+            allow_fallback=allow_fallback,
+            response_format=response_format,
+            fallback=fallback,
+            extra=extra,
+            decision=decision,
+        )
+
+    async def _aplan(
+        self,
+        messages: list[Message],
+        *,
+        model: str | None,
+        goal: Goal | None,
+        max_cost_usd: float | None,
+        allow_fallback: bool | None,
+        response_format: str | None,
+        fallback: list[str] | None = None,
+        extra: dict[str, object] | None = None,
+    ) -> RoutePlan:
+        resolved, _reason = resolve_override(model, self._instance_default)
+        decision: Decision | None = None
+        if resolved == "auto" and not self._fast_path_skips_decider(
+            messages,
+            extra=extra,
+            goal=goal,
+            max_cost_usd=max_cost_usd,
+            response_format=response_format,
+        ):
+            decision = await self._decide_async(messages)
+        return self._finish_plan(
+            messages,
+            model=model,
+            goal=goal,
+            max_cost_usd=max_cost_usd,
+            allow_fallback=allow_fallback,
+            response_format=response_format,
+            fallback=fallback,
+            extra=extra,
+            decision=decision,
+        )
+
+    def _fast_path_skips_decider(
+        self,
+        messages: list[Message],
+        *,
+        extra: dict[str, object] | None,
+        goal: Goal | None,
+        max_cost_usd: float | None,
+        response_format: str | None,
+    ) -> bool:
+        try:
+            candidates, _rejections = auto_candidates(
+                self._registry,
+                goal=goal or self._registry.config.default_goal,
+                messages=messages,
+                max_cost_usd=max_cost_usd,
+                require_json=_wants_json(response_format),
+                require_tools=has_tools(extra),
+            )
+        except NoCandidateError:
+            return True
+        return match_fast_path(candidates, messages, extra) is not None
+
+    def _finish_plan(
+        self,
+        messages: list[Message],
+        *,
+        model: str | None,
+        goal: Goal | None,
+        max_cost_usd: float | None,
+        allow_fallback: bool | None,
+        response_format: str | None,
+        fallback: list[str] | None,
+        extra: dict[str, object] | None,
+        decision: Decision | None,
+    ) -> RoutePlan:
         resolved, reason = resolve_override(model, self._instance_default)
         effective_goal: Goal = goal or self._registry.config.default_goal
         confidence: float | None = None
+        used_decision: Decision | None = None
 
         if resolved == "auto":
             candidates, _rejections = auto_candidates(
@@ -617,8 +813,12 @@ class Routeway:
                 require_json=_wants_json(response_format),
                 require_tools=has_tools(extra),
             )
-            pool, reason, confidence = self._auto_pool(
-                candidates, messages, extra=extra, goal=effective_goal
+            pool, reason, confidence, used_decision = self._auto_pool(
+                candidates,
+                messages,
+                extra=extra,
+                goal=effective_goal,
+                decision=decision,
             )
             spec = self._pick_healthy(pool)
         else:
@@ -637,7 +837,13 @@ class Routeway:
             max_retries=fallback_cfg.max_retries,
             escalate_weak_light_to_heavy=fallback_cfg.escalate_weak_light_to_heavy,
         )
-        return RoutePlan(spec=spec, reason=reason, chain=chain, confidence=confidence)
+        return RoutePlan(
+            spec=spec,
+            reason=reason,
+            chain=chain,
+            confidence=confidence,
+            decider=used_decision,
+        )
 
     def _auto_pool(
         self,
@@ -646,11 +852,11 @@ class Routeway:
         *,
         extra: dict[str, object] | None,
         goal: Goal,
-    ) -> tuple[list[ModelSpec], str, float | None]:
+        decision: Decision | None = None,
+    ) -> tuple[list[ModelSpec], str, float | None, Decision | None]:
         fast = match_fast_path(candidates, messages, extra)
         if fast is not None:
-            return pool_for_tier(candidates, fast.tier), fast.reason, None
-        decision = self._decide_sync(messages)
+            return pool_for_tier(candidates, fast.tier), fast.reason, None, None
         if decision is not None and decision.tier is not None:
             gated = apply_confidence_gate(
                 decision, self._registry.config.decider.confidence_threshold
@@ -660,9 +866,10 @@ class Routeway:
                 pool_for_tier(candidates, gated.tier),
                 f"auto:decider:{gated.tier.value}",
                 gated.confidence,
+                decision,
             )
         winner = pick_goal_winner(candidates, goal)
-        return same_tier_pool(candidates, winner), f"auto:{goal}", None
+        return same_tier_pool(candidates, winner), f"auto:{goal}", None, None
 
     def _pick_healthy(self, pool: list[ModelSpec]) -> ModelSpec:
         cb = self._registry.config.fallback.circuit_breaker
@@ -689,7 +896,56 @@ class Routeway:
             )
         except ProviderError:
             return None
-        return parse_decision(result.text)
+        return self._decision_from_chat(spec, result)
+
+    async def _decide_async(self, messages: list[Message]) -> Decision | None:
+        if self._decide is not None:
+            return self._decide(messages)
+        cfg = self._registry.config.decider
+        spec = decider_spec(cfg, self._registry)
+        if spec is None:
+            return None
+        trimmed = trim_for_decider(messages, cfg.max_input_tokens)
+        try:
+            result = await self._providers.for_spec(spec).achat(
+                spec,
+                trimmed,
+                timeout=self._timeout(spec),
+                extra={"max_tokens": 64},
+            )
+        except ProviderError:
+            return None
+        return self._decision_from_chat(spec, result)
+
+    def _decision_from_chat(self, spec: ModelSpec, result: Any) -> Decision:
+        parsed = parse_decision(result.text)
+        return Decision(
+            tier=parsed.tier,
+            confidence=parsed.confidence,
+            raw=parsed.raw,
+            usage=result.usage,
+            cost_usd=_cost(spec, result.usage),
+            model_alias=spec.alias,
+        )
+
+    def _charge_decider(self, plan: RoutePlan, tags: dict[str, str]) -> None:
+        if plan.decider is None:
+            return
+        self._ledger.record(
+            plan.decider.cost_usd,
+            tags={**tags, "feature": "decider"},
+            model_alias=plan.decider.model_alias or "_decider",
+        )
+
+    def _provider_extra(
+        self, extra: dict[str, object] | None, response_format: str | None
+    ) -> dict[str, object] | None:
+        body = dict(extra or {})
+        if response_format and "response_format" not in body:
+            kind = response_format.lower()
+            if kind in {"json", "json_object", "json_schema"}:
+                body["response_format"] = {"type": "json_object"}
+        return body or None
 
     def _cache_key_for(
         self,
@@ -701,6 +957,8 @@ class Routeway:
         response_format: str | None,
         extra: dict[str, object] | None,
         schema: Any = None,
+        allow_fallback: bool | None = None,
+        fallback: list[str] | None = None,
     ) -> str:
         request_model, _reason = resolve_override(model, self._instance_default)
         effective_goal: Goal = goal or self._registry.config.default_goal
@@ -712,6 +970,9 @@ class Routeway:
             response_format=response_format,
             extra=extra,
             schema=schema,
+            fingerprint=self._registry.fingerprint(),
+            allow_fallback=allow_fallback,
+            fallback=fallback,
         )
 
     def _lookup_cache(
@@ -724,7 +985,12 @@ class Routeway:
         response_format: str | None,
         extra: dict[str, object] | None,
         schema: Any = None,
+        allow_fallback: bool | None = None,
+        fallback: list[str] | None = None,
+        cache: bool | None = None,
     ) -> Response | None:
+        if cache is False:
+            return None
         payload = self._cache.get(
             self._cache_key_for(
                 messages,
@@ -734,6 +1000,8 @@ class Routeway:
                 response_format=response_format,
                 extra=extra,
                 schema=schema,
+                allow_fallback=allow_fallback,
+                fallback=fallback,
             )
         )
         if payload is None:
@@ -756,19 +1024,25 @@ class Routeway:
         extra: dict[str, object] | None,
         response_format: str | None,
         schema: Any = None,
+        allow_fallback: bool | None = None,
+        fallback: list[str] | None = None,
+        cache: bool | None = None,
     ) -> Response:
-        self._cache.set(
-            self._cache_key_for(
-                messages,
-                model=model,
-                goal=goal,
-                tags=result.tags,
-                response_format=response_format,
-                extra=extra,
-                schema=schema,
-            ),
-            result.model_dump(),
-        )
+        if cache is not False:
+            self._cache.set(
+                self._cache_key_for(
+                    messages,
+                    model=model,
+                    goal=goal,
+                    tags=result.tags,
+                    response_format=response_format,
+                    extra=extra,
+                    schema=schema,
+                    allow_fallback=allow_fallback,
+                    fallback=fallback,
+                ),
+                result.model_dump(),
+            )
         self._ledger.record(result.cost_usd, tags=result.tags, model_alias=result.model_alias)
         soft = self._registry.config.budget.soft_cap_usd
         if soft is not None and self._ledger.total >= soft:
@@ -828,6 +1102,48 @@ class Routeway:
         finally:
             self._balancer.release(alias, key)
 
+    def _success_response(
+        self,
+        *,
+        result: Any,
+        spec: ModelSpec,
+        key: str | None,
+        primary_reason: str,
+        request_id: str,
+        tags: dict[str, str],
+        attempts: list[Attempt],
+        text: str,
+        parsed: Any,
+        started_all: float,
+        latency: float,
+    ) -> Response:
+        cost = _cost(spec, result.usage)
+        attempts.append(
+            Attempt(
+                model_alias=spec.alias,
+                provider_model=result.provider_model,
+                success=True,
+                latency_ms=latency,
+                usage=result.usage,
+                cost_usd=cost,
+                api_key_env=key,
+            )
+        )
+        return Response(
+            text=text,
+            model_alias=spec.alias,
+            provider_model=result.provider_model,
+            route_reason=primary_reason,
+            request_id=request_id,
+            usage=result.usage,
+            cost_usd=cost,
+            latency_ms=(time.perf_counter() - started_all) * 1000,
+            attempts=attempts,
+            tags=tags,
+            parsed=parsed,
+            tool_calls=list(result.tool_calls),
+        )
+
     def _run_sync_chain(
         self,
         chain: list[ModelSpec],
@@ -844,6 +1160,7 @@ class Routeway:
         started_all = time.perf_counter()
         last_error: ProviderError | None = None
         retry_on = self._registry.config.fallback.retry_on
+        call_extra = self._provider_extra(extra, response_format)
 
         for index, spec in enumerate(chain):
             if not self._acquire_circuit(spec, chain[index:]):
@@ -851,77 +1168,74 @@ class Routeway:
                 continue
             tried_keys: set[str] = set()
             stop_chain = False
-            while True:
-                bound, key = self._bind_key(spec, tried_keys)
-                if bound is None:
-                    attempts.append(_exhausted_attempt(spec))
-                    break
-                if key is not None:
-                    tried_keys.add(key)
-                started = time.perf_counter()
-                with self._in_flight(spec.alias, key):
-                    try:
-                        result = self._providers.for_spec(bound).chat(
-                            bound,
-                            messages,
-                            timeout=self._timeout(bound),
-                            extra=extra,
-                        )
-                    except ProviderError as exc:
-                        last_error = exc
-                        self._record_failure(spec, key, exc)
-                        attempts.append(
-                            _error_attempt(spec, exc, key, (time.perf_counter() - started) * 1000)
-                        )
-                        if not should_continue_chain(exc, retry_on):
-                            stop_chain = True
-                            break
-                        if _retry_next_key(exc, key):
-                            continue
+            try:
+                while True:
+                    bound, key = self._bind_key(spec, tried_keys)
+                    if bound is None:
+                        attempts.append(_exhausted_attempt(spec))
                         break
-
-                    try:
-                        ctx = OutputContext(response_format=response_format, schema=schema)
-                        text = self._guardrails.run_output(result.text, ctx)
-                    except ProviderError as weak:
-                        last_error = weak
-                        self._record_failure(spec, key, weak)
-                        attempts.append(
-                            _error_attempt(spec, weak, key, (time.perf_counter() - started) * 1000)
-                        )
-                        if not should_continue_chain(weak, retry_on):
-                            stop_chain = True
+                    if key is not None:
+                        tried_keys.add(key)
+                    started = time.perf_counter()
+                    with self._in_flight(spec.alias, key):
+                        try:
+                            result = self._providers.for_spec(bound).chat(
+                                bound,
+                                messages,
+                                timeout=self._timeout(bound),
+                                extra=call_extra,
+                            )
+                        except ProviderError as exc:
+                            last_error = exc
+                            self._record_failure(spec, key, exc)
+                            attempts.append(
+                                _error_attempt(
+                                    spec, exc, key, (time.perf_counter() - started) * 1000
+                                )
+                            )
+                            if not should_continue_chain(exc, retry_on):
+                                stop_chain = True
+                                break
+                            if _retry_next_key(exc, key):
+                                continue
                             break
-                        break
-
-                    latency = (time.perf_counter() - started) * 1000
-                    self._balancer.note_latency(spec.alias, key, latency)
-                    self._circuit.note_success(spec.alias)
-                    cost = _cost(spec, result.usage)
-                    attempts.append(
-                        Attempt(
-                            model_alias=spec.alias,
-                            provider_model=result.provider_model,
-                            success=True,
-                            latency_ms=latency,
-                            usage=result.usage,
-                            cost_usd=cost,
-                            api_key_env=key,
+                        try:
+                            ctx = OutputContext(
+                                response_format=response_format,
+                                schema=schema,
+                                tool_calls=list(result.tool_calls),
+                            )
+                            text = self._guardrails.run_output(result.text, ctx)
+                        except ProviderError as weak:
+                            last_error = weak
+                            self._record_failure(spec, key, weak)
+                            attempts.append(
+                                _error_attempt(
+                                    spec, weak, key, (time.perf_counter() - started) * 1000
+                                )
+                            )
+                            if not should_continue_chain(weak, retry_on):
+                                stop_chain = True
+                                break
+                            break
+                        latency = (time.perf_counter() - started) * 1000
+                        self._balancer.note_latency(spec.alias, key, latency)
+                        self._circuit.note_success(spec.alias)
+                        return self._success_response(
+                            result=result,
+                            spec=spec,
+                            key=key,
+                            primary_reason=primary_reason,
+                            request_id=request_id,
+                            tags=tags,
+                            attempts=attempts,
+                            text=text,
+                            parsed=ctx.parsed,
+                            started_all=started_all,
+                            latency=latency,
                         )
-                    )
-                    return Response(
-                        text=text,
-                        model_alias=spec.alias,
-                        provider_model=result.provider_model,
-                        route_reason=primary_reason,
-                        request_id=request_id,
-                        usage=result.usage,
-                        cost_usd=cost,
-                        latency_ms=(time.perf_counter() - started_all) * 1000,
-                        attempts=attempts,
-                        tags=tags,
-                        parsed=ctx.parsed,
-                    )
+            finally:
+                self._circuit.release_probe(spec.alias)
             if stop_chain:
                 break
 
@@ -944,6 +1258,7 @@ class Routeway:
         started_all = time.perf_counter()
         last_error: ProviderError | None = None
         retry_on = self._registry.config.fallback.retry_on
+        call_extra = self._provider_extra(extra, response_format)
 
         for index, spec in enumerate(chain):
             if not self._acquire_circuit(spec, chain[index:]):
@@ -951,80 +1266,77 @@ class Routeway:
                 continue
             tried_keys: set[str] = set()
             stop_chain = False
-            while True:
-                bound, key = self._bind_key(spec, tried_keys)
-                if bound is None:
-                    attempts.append(_exhausted_attempt(spec))
-                    break
-                if key is not None:
-                    tried_keys.add(key)
-                started = time.perf_counter()
-                self._balancer.acquire(spec.alias, key)
-                try:
-                    result = await self._providers.for_spec(bound).achat(
-                        bound,
-                        messages,
-                        timeout=self._timeout(bound),
-                        extra=extra,
-                    )
-                except ProviderError as exc:
-                    last_error = exc
-                    self._record_failure(spec, key, exc)
-                    attempts.append(
-                        _error_attempt(spec, exc, key, (time.perf_counter() - started) * 1000)
-                    )
-                    if not should_continue_chain(exc, retry_on):
-                        stop_chain = True
+            try:
+                while True:
+                    bound, key = self._bind_key(spec, tried_keys)
+                    if bound is None:
+                        attempts.append(_exhausted_attempt(spec))
                         break
-                    if _retry_next_key(exc, key):
-                        continue
-                    break
-                else:
+                    if key is not None:
+                        tried_keys.add(key)
+                    started = time.perf_counter()
+                    self._balancer.acquire(spec.alias, key)
                     try:
-                        ctx = OutputContext(response_format=response_format, schema=schema)
-                        text = self._guardrails.run_output(result.text, ctx)
-                    except ProviderError as weak:
-                        last_error = weak
-                        self._record_failure(spec, key, weak)
+                        result = await self._providers.for_spec(bound).achat(
+                            bound,
+                            messages,
+                            timeout=self._timeout(bound),
+                            extra=call_extra,
+                        )
+                    except ProviderError as exc:
+                        last_error = exc
+                        self._record_failure(spec, key, exc)
                         attempts.append(
                             _error_attempt(
-                                spec, weak, key, (time.perf_counter() - started) * 1000
+                                spec, exc, key, (time.perf_counter() - started) * 1000
                             )
                         )
-                        if not should_continue_chain(weak, retry_on):
+                        if not should_continue_chain(exc, retry_on):
                             stop_chain = True
                             break
+                        if _retry_next_key(exc, key):
+                            continue
                         break
-                    latency = (time.perf_counter() - started) * 1000
-                    self._balancer.note_latency(spec.alias, key, latency)
-                    self._circuit.note_success(spec.alias)
-                    cost = _cost(spec, result.usage)
-                    attempts.append(
-                        Attempt(
-                            model_alias=spec.alias,
-                            provider_model=result.provider_model,
-                            success=True,
-                            latency_ms=latency,
-                            usage=result.usage,
-                            cost_usd=cost,
-                            api_key_env=key,
+                    else:
+                        try:
+                            ctx = OutputContext(
+                                response_format=response_format,
+                                schema=schema,
+                                tool_calls=list(result.tool_calls),
+                            )
+                            text = self._guardrails.run_output(result.text, ctx)
+                        except ProviderError as weak:
+                            last_error = weak
+                            self._record_failure(spec, key, weak)
+                            attempts.append(
+                                _error_attempt(
+                                    spec, weak, key, (time.perf_counter() - started) * 1000
+                                )
+                            )
+                            if not should_continue_chain(weak, retry_on):
+                                stop_chain = True
+                                break
+                            break
+                        latency = (time.perf_counter() - started) * 1000
+                        self._balancer.note_latency(spec.alias, key, latency)
+                        self._circuit.note_success(spec.alias)
+                        return self._success_response(
+                            result=result,
+                            spec=spec,
+                            key=key,
+                            primary_reason=primary_reason,
+                            request_id=request_id,
+                            tags=tags,
+                            attempts=attempts,
+                            text=text,
+                            parsed=ctx.parsed,
+                            started_all=started_all,
+                            latency=latency,
                         )
-                    )
-                    return Response(
-                        text=text,
-                        model_alias=spec.alias,
-                        provider_model=result.provider_model,
-                        route_reason=primary_reason,
-                        request_id=request_id,
-                        usage=result.usage,
-                        cost_usd=cost,
-                        latency_ms=(time.perf_counter() - started_all) * 1000,
-                        attempts=attempts,
-                        tags=tags,
-                        parsed=ctx.parsed,
-                    )
-                finally:
-                    self._balancer.release(spec.alias, key)
+                    finally:
+                        self._balancer.release(spec.alias, key)
+            finally:
+                self._circuit.release_probe(spec.alias)
             if stop_chain:
                 break
 

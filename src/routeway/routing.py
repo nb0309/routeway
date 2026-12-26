@@ -9,7 +9,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import NamedTuple
 
+from routeway.decider import Decision
 from routeway.exceptions import NoCandidateError, ProviderError, UnknownModelError
+from routeway.jsonutil import loads_jsonish
 from routeway.registry import ModelRegistry
 from routeway.types import FallbackConfig, Goal, Message, ModelSpec, ModelTier
 
@@ -22,6 +24,7 @@ class RoutePlan(NamedTuple):
     reason: str
     chain: list[ModelSpec]
     confidence: float | None = None
+    decider: Decision | None = None
 
 # ~4 chars per token is good enough to gate context_window before a real tokenizer exists.
 _CHARS_PER_TOKEN = 4
@@ -52,7 +55,11 @@ def resolve_override(call_model: str | None, instance_default: str) -> tuple[str
 
 
 def estimate_prompt_tokens(messages: list[Message]) -> int:
-    total_chars = sum(len(message.content) for message in messages)
+    total_chars = 0
+    for message in messages:
+        total_chars += len(message.content)
+        for call in message.tool_calls:
+            total_chars += len(call.name) + len(call.arguments)
     return max(1, total_chars // _CHARS_PER_TOKEN)
 
 
@@ -148,10 +155,15 @@ def _score(spec: ModelSpec, goal: Goal) -> tuple[float, float, float]:
     return (tier_rank, -spec.weight, 0.0)
 
 
-def ensure_known(registry: ModelRegistry, alias: str) -> ModelSpec:
+def ensure_known(
+    registry: ModelRegistry, alias: str, *, require_enabled: bool = True
+) -> ModelSpec:
     if alias == "auto":
         raise UnknownModelError("'auto' is not a concrete model alias")
-    return registry.get(alias)
+    spec = registry.get(alias)
+    if require_enabled and not spec.enabled:
+        raise UnknownModelError(f"Model alias {alias!r} is disabled")
+    return spec
 
 
 _REFUSAL_MARKERS = (
@@ -178,8 +190,9 @@ def build_fallback_chain(
 
     seen = {primary.alias}
     extra: list[ModelSpec] = []
+    heavies: list[ModelSpec] = []
 
-    def add(alias: str) -> None:
+    def add(alias: str, *, bucket: list[ModelSpec]) -> None:
         if alias in seen:
             return
         try:
@@ -189,22 +202,30 @@ def build_fallback_chain(
         if not spec.enabled:
             return
         seen.add(alias)
-        extra.append(spec)
+        bucket.append(spec)
 
     for alias in per_call or []:
-        add(alias)
+        add(alias, bucket=extra)
     for alias in registry.resolve_fallback_chain(primary.alias):
-        add(alias)
+        add(alias, bucket=extra)
     for spec in registry.list_all():
         if spec.tier is primary.tier:
-            add(spec.alias)
+            add(spec.alias, bucket=extra)
     if primary.tier is ModelTier.LIGHT and escalate_weak_light_to_heavy:
-        heavies = [spec for spec in registry.list_all() if spec.tier is ModelTier.HEAVY]
-        heavies.sort(key=lambda spec: (-spec.weight, spec.alias))
-        for spec in heavies:
-            add(spec.alias)
+        ranked = [spec for spec in registry.list_all() if spec.tier is ModelTier.HEAVY]
+        ranked.sort(key=lambda spec: (-spec.weight, spec.alias))
+        for spec in ranked:
+            add(spec.alias, bucket=heavies)
 
-    return [primary, *extra[:max_retries]]
+    reserve = 1 if heavies else 0
+    room = max(0, max_retries - reserve)
+    picked = extra[:room]
+    if reserve:
+        for spec in heavies:
+            if spec.alias not in {item.alias for item in picked}:
+                picked.append(spec)
+                break
+    return [primary, *picked[:max_retries]]
 
 
 def retry_trigger(exc: ProviderError) -> str | None:
@@ -247,7 +268,7 @@ def weak_answer_error(text: str, *, want_json: bool) -> ProviderError | None:
         return ProviderError("empty content", retryable=True, kind="empty_response")
     if want_json:
         try:
-            json.loads(text)
+            loads_jsonish(text)
         except json.JSONDecodeError:
             return ProviderError("invalid JSON response", retryable=True, kind="empty_response")
     return None
@@ -259,9 +280,10 @@ def fallback_allowed(
     pinned: bool,
     allow_fallback: bool | None,
 ) -> bool:
-    allow = cfg.enabled
-    if pinned:
-        allow = cfg.allow_fallback_when_pinned
     if allow_fallback is not None:
-        allow = allow_fallback
-    return allow
+        return allow_fallback
+    if not cfg.enabled:
+        return False
+    if pinned:
+        return cfg.allow_fallback_when_pinned
+    return True

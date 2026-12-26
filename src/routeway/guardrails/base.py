@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from routeway.types import Message
+from routeway.types import Message, ToolCall
 
 
 @dataclass
@@ -13,6 +13,7 @@ class OutputContext:
     response_format: str | None = None
     schema: Any = None
     parsed: Any = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
 
 
 class InputGuardrail(Protocol):

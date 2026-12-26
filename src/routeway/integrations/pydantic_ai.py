@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - optional extra
     pass
 
 
-class RoutewayPydanticModel(_PAIBase):  # type: ignore[misc]
+class RoutewayPydanticModel(_PAIBase):  # type: ignore[misc, unused-ignore]
     """PydanticAI-compatible model backed by a ``Routeway`` gateway."""
 
     gateway: Routeway

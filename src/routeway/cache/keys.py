@@ -31,15 +31,28 @@ def cache_key(
     response_format: str | None,
     extra: Mapping[str, object] | None,
     schema: Any = None,
+    fingerprint: str | None = None,
+    allow_fallback: bool | None = None,
+    fallback: Sequence[str] | None = None,
 ) -> str:
     payload = {
         "tenant": tenant,
-        "messages": [{"role": item.role, "content": item.content} for item in messages],
+        "messages": [
+            {
+                "role": item.role,
+                "content": item.content,
+                "tool_calls": [call.model_dump() for call in item.tool_calls],
+            }
+            for item in messages
+        ],
         "model": request_model,
         "goal": goal,
         "response_format": response_format,
         "extra": extra or {},
         "schema": schema_fingerprint(schema),
+        "fingerprint": fingerprint or "",
+        "allow_fallback": allow_fallback,
+        "fallback": list(fallback or []),
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()

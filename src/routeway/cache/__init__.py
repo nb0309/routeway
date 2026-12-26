@@ -21,7 +21,11 @@ def make_cache(config: CacheConfig, *, redis_client: object | None = None) -> Ca
     if redis_client is not None:
         from routeway.cache.redis import RedisCache
 
-        return RedisCache(redis_client, ttl_seconds=config.ttl_seconds)  # type: ignore[arg-type]
+        return RedisCache(
+            redis_client,  # type: ignore[arg-type]
+            ttl_seconds=config.ttl_seconds,
+            prefix=config.key_prefix,
+        )
     try:
         import redis as redis_lib
     except ImportError as exc:
@@ -36,7 +40,9 @@ def make_cache(config: CacheConfig, *, redis_client: object | None = None) -> Ca
         )
     from routeway.cache.redis import RedisCache
 
-    return RedisCache(redis_lib.from_url(url), ttl_seconds=config.ttl_seconds)
+    return RedisCache(
+        redis_lib.from_url(url), ttl_seconds=config.ttl_seconds, prefix=config.key_prefix
+    )
 
 
 __all__ = ["Cache", "MemoryCache", "NullCache", "cache_key", "make_cache"]

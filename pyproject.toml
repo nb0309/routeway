@@ -8,13 +8,13 @@ version = "0.1.0"
 description = "In-process Python LLM gateway with a model registry, heuristic routing, and fallback."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "Routeway" }]
 keywords = ["llm", "gateway", "routing", "openai"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -51,7 +51,7 @@ dev = [
 routeway = "routeway.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/routeway/routeway"
+Homepage = "https://github.com/nb0309/routeway"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -86,5 +86,15 @@ module = [
     "pydantic_ai.*",
     "openai",
     "openai.*",
+    "redis",
+    "redis.*",
+    "opentelemetry",
+    "opentelemetry.*",
+    "psycopg",
+    "psycopg.*",
 ]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["routeway.integrations.*"]
+warn_unused_ignores = false

@@ -21,6 +21,7 @@ from routeway.types import Response, StreamDelta
 class ChoiceMessage:
     role: str
     content: str | None
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 @dataclass
@@ -166,8 +167,12 @@ def to_chat_completion(result: Response) -> ChatCompletion:
         choices=[
             Choice(
                 index=0,
-                message=ChoiceMessage(role="assistant", content=result.text),
-                finish_reason="stop",
+                message=ChoiceMessage(
+                    role="assistant",
+                    content=result.text or None,
+                    tool_calls=_openai_tool_calls(result),
+                ),
+                finish_reason="tool_calls" if result.tool_calls else "stop",
             )
         ],
         usage=usage,
@@ -297,6 +302,19 @@ async def _collect_stream(
     async for delta in gateway.astream(messages=messages, model=model, **options):
         out.append(to_chat_chunk(delta))
     return out
+
+
+def _openai_tool_calls(result: Response) -> list[dict[str, Any]] | None:
+    if not result.tool_calls:
+        return None
+    return [
+        {
+            "id": call.id,
+            "type": "function",
+            "function": {"name": call.name, "arguments": call.arguments},
+        }
+        for call in result.tool_calls
+    ]
 
 
 async def _async_stream(

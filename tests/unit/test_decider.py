@@ -68,6 +68,7 @@ def test_tools_fast_path_and_has_tools() -> None:
     )
     assert matched is not None
     assert matched.reason == "rule:tools"
+    assert matched.tier is ModelTier.HEAVY
 
 
 def test_context_fast_path_when_no_light_fits() -> None:

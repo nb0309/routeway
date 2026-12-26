@@ -20,6 +20,7 @@ from routeway.types import (
     Response,
     RoutewayConfig,
     StreamDelta,
+    ToolCall,
     Usage,
 )
 
@@ -40,6 +41,7 @@ __all__ = [
     "RoutewayConfig",
     "RoutewayError",
     "StreamDelta",
+    "ToolCall",
     "UnknownModelError",
     "Usage",
 ]

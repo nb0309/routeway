@@ -24,14 +24,21 @@ except ImportError:  # pragma: no cover - optional extra
 
 
 class _SimpleAIMessage:
-    def __init__(self, content: str, *, model_alias: str | None = None) -> None:
+    def __init__(
+        self,
+        content: str,
+        *,
+        model_alias: str | None = None,
+        tool_calls: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.content = content
         self.type = "ai"
         self.role = "assistant"
         self.model_alias = model_alias
+        self.tool_calls = tool_calls or []
 
 
-class RoutewayChatModel(_LCBase):  # type: ignore[misc]
+class RoutewayChatModel(_LCBase):  # type: ignore[misc, unused-ignore]
     """Chat model that routes every call through a shared ``Routeway`` gateway."""
 
     gateway: Routeway
@@ -156,11 +163,20 @@ def _lc_input_to_messages(value: Any) -> list[Message]:
 
 
 def _ai_message(result: Response) -> Any:
+    tool_calls = [
+        {
+            "id": call.id,
+            "name": call.name,
+            "args": _args_dict(call.arguments),
+        }
+        for call in result.tool_calls
+    ]
     try:
         from langchain_core.messages import AIMessage
 
         return AIMessage(
             content=result.text,
+            tool_calls=tool_calls,
             response_metadata={
                 "model_alias": result.model_alias,
                 "route_reason": result.route_reason,
@@ -168,7 +184,9 @@ def _ai_message(result: Response) -> Any:
             },
         )
     except ImportError:
-        return _SimpleAIMessage(result.text, model_alias=result.model_alias)
+        return _SimpleAIMessage(
+            result.text, model_alias=result.model_alias, tool_calls=tool_calls
+        )
 
 
 def _ai_message_text(text: str, *, model_alias: str | None) -> Any:
@@ -182,13 +200,22 @@ def _ai_message_text(text: str, *, model_alias: str | None) -> Any:
 
 def _chat_result(result: Response) -> Any:
     try:
-        from langchain_core.messages import AIMessage
         from langchain_core.outputs import ChatGeneration, ChatResult
 
-        message = AIMessage(content=result.text)
+        message = _ai_message(result)
         return ChatResult(generations=[ChatGeneration(message=message)])
     except ImportError:
         return _SimpleAIMessage(result.text, model_alias=result.model_alias)
+
+
+def _args_dict(arguments: str) -> dict[str, Any]:
+    try:
+        import json
+
+        parsed = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _tool_schema(tool: Any) -> dict[str, Any]:

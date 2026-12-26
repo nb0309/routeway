@@ -10,7 +10,7 @@ from typing import Any
 from routeway.exceptions import UnknownModelError
 from routeway.providers.openai_compat import DEFAULT_API_KEY_ENV
 from routeway.registry import ModelRegistry
-from routeway.types import DeciderConfig, Message, ModelSpec, ModelTier
+from routeway.types import DeciderConfig, Message, ModelSpec, ModelTier, Usage
 
 DECIDER_SYSTEM = (
     "Classify the user task as light or heavy. "
@@ -37,6 +37,9 @@ class Decision:
     tier: ModelTier | None
     confidence: float | None = None
     raw: str = ""
+    usage: Usage | None = None
+    cost_usd: float | None = None
+    model_alias: str | None = None
 
 
 def decider_spec(config: DeciderConfig, registry: ModelRegistry) -> ModelSpec | None:

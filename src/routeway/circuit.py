@@ -45,6 +45,11 @@ class CircuitBreaker:
                 self._probe_in_flight.add(alias)
             return True
 
+    def release_probe(self, alias: str) -> None:
+        """Drop a half-open probe reservation without changing open/closed state."""
+        with self._lock:
+            self._probe_in_flight.discard(alias)
+
     def note_success(self, alias: str) -> None:
         with self._lock:
             self._failures.pop(alias, None)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Any, Literal
 
@@ -83,7 +85,7 @@ class ModelSpec(BaseModel):
 
 
 class DeciderConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     model: str | None = None
     confidence_threshold: float = 0.75
@@ -94,21 +96,21 @@ class DeciderConfig(BaseModel):
 
 
 class LoadBalancingConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     strategy: LoadBalancingStrategy = "weighted_round_robin"
     respect_rate_limits: bool = True
 
 
 class CircuitBreakerConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     failure_threshold: int = 5
     cooldown_seconds: int = 60
 
 
 class FallbackConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
     max_retries: int = 2
@@ -131,24 +133,25 @@ BudgetState = Literal["ok", "soft_exceeded"]
 
 
 class CacheConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
     backend: CacheBackend = "memory"
     max_entries: int = 1024
     ttl_seconds: int = 3600
     redis_url_env: str = "REDIS_URL"
+    key_prefix: str = "routeway"
 
 
 class BudgetConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     hard_cap_usd: float | None = None
     soft_cap_usd: float | None = None
 
 
 class GuardrailsConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
     input: list[str] = Field(default_factory=lambda: ["prompt_injection", "pii"])
@@ -159,14 +162,14 @@ class GuardrailsConfig(BaseModel):
 
 
 class SqliteSinkConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     path: str = ".routeway/traces.db"
     retention_days: int = 30
 
 
 class ObservabilityConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     sinks: list[str] = Field(default_factory=list)
     capture_payloads: bool = False
@@ -177,7 +180,7 @@ class ObservabilityConfig(BaseModel):
 
 
 class RoutewayConfig(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
 
     default_model: str = "auto"
     default_goal: Goal = "cheapest"
@@ -208,9 +211,18 @@ class RoutewayConfig(BaseModel):
         return self
 
 
+class ToolCall(BaseModel):
+    id: str = ""
+    name: str
+    arguments: str = "{}"
+
+
 class Message(BaseModel):
     role: str
-    content: str
+    content: str = ""
+    name: str | None = None
+    tool_call_id: str | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
 
 
 class Usage(BaseModel):
@@ -246,6 +258,7 @@ class Response(BaseModel):
     budget_state: BudgetState = "ok"
     parsed: Any = None
     decider_confidence: float | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
 
 
 class StreamDelta(BaseModel):
@@ -258,6 +271,7 @@ class StreamDelta(BaseModel):
     done: bool = False
     route_reason: str | None = None
     attempts: list[Attempt] | None = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
 
 
 class ChatResult(BaseModel):
@@ -265,13 +279,44 @@ class ChatResult(BaseModel):
     provider_model: str | None = None
     usage: Usage = Field(default_factory=Usage)
     raw: dict[str, Any] = Field(default_factory=dict)
+    tool_calls: list[ToolCall] = Field(default_factory=list)
 
 
-def as_messages(messages: list[Message | dict[str, str]]) -> list[Message]:
+def as_messages(messages: Sequence[Message | Mapping[str, Any]]) -> list[Message]:
     out: list[Message] = []
     for item in messages:
         if isinstance(item, Message):
             out.append(item)
-        else:
-            out.append(Message(role=item["role"], content=item["content"]))
+            continue
+        calls = item.get("tool_calls") or []
+        parsed_calls = [
+            call if isinstance(call, ToolCall) else ToolCall.model_validate(_coerce_tool_call(call))
+            for call in calls
+        ]
+        out.append(
+            Message(
+                role=str(item.get("role") or "user"),
+                content=str(item.get("content") or ""),
+                name=str(item["name"]) if item.get("name") else None,
+                tool_call_id=str(item["tool_call_id"]) if item.get("tool_call_id") else None,
+                tool_calls=parsed_calls,
+            )
+        )
     return out
+
+
+def _coerce_tool_call(call: object) -> dict[str, Any]:
+    if isinstance(call, Mapping):
+        function = call.get("function") if isinstance(call.get("function"), Mapping) else {}
+        name = call.get("name") or (function.get("name") if isinstance(function, Mapping) else "")
+        arguments = call.get("arguments")
+        if arguments is None and isinstance(function, Mapping):
+            arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {})
+        return {
+            "id": str(call.get("id") or ""),
+            "name": str(name or ""),
+            "arguments": arguments,
+        }
+    return {"id": "", "name": str(call), "arguments": "{}"}

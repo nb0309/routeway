@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 from collections.abc import Callable
 from queue import Empty, Queue
 
@@ -38,13 +39,15 @@ class OnlineSampler:
         self._queue.put((response.request_id, response.text, response))
 
     def flush(self, timeout: float = 2.0) -> None:
-        self._queue.join()
-        del timeout
+        deadline = time.monotonic() + max(0.0, timeout)
+        while self._queue.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
 
     def close(self) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
+            self._thread = None
 
     def _run(self) -> None:
         while not self._stop.is_set():

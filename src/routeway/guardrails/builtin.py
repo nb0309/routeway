@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import re
+from json import JSONDecodeError
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
 from routeway.exceptions import GuardrailError, ProviderError
 from routeway.guardrails.base import OutputContext
+from routeway.jsonutil import loads_jsonish
 from routeway.routing import weak_answer_error
 from routeway.types import Message
 
@@ -75,7 +76,8 @@ class EmptyOrRefusalRail:
     name = "empty_or_refusal"
 
     def apply(self, text: str, ctx: OutputContext) -> str:
-        del ctx
+        if ctx.tool_calls:
+            return text
         err = weak_answer_error(text, want_json=False)
         if err is not None:
             raise err
@@ -86,11 +88,13 @@ class JsonSchemaRail:
     name = "json_schema"
 
     def apply(self, text: str, ctx: OutputContext) -> str:
+        if ctx.tool_calls and ctx.schema is None and not _wants_json(ctx.response_format):
+            return text
         if ctx.schema is None and not _wants_json(ctx.response_format):
             return text
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
+            data = loads_jsonish(text)
+        except JSONDecodeError as exc:
             raise ProviderError(
                 "invalid JSON response", retryable=True, kind="empty_response"
             ) from exc

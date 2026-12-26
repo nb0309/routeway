@@ -70,7 +70,7 @@ def save_yaml(path: str | Path, config: RoutewayConfig) -> None:
 
 
 def config_to_yaml_dict(config: RoutewayConfig) -> dict[str, Any]:
-    data = config.model_dump(mode="json", exclude_none=True)
+    data = config.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
     models: dict[str, Any] = {}
     for alias, spec in (data.get("models") or {}).items():
         if isinstance(spec, dict):

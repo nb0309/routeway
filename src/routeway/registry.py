@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 
 from pydantic import ValidationError
@@ -38,6 +40,27 @@ class ModelRegistry:
 
     def list_enabled(self) -> list[ModelSpec]:
         return [spec for spec in self.list_all() if spec.enabled]
+
+    def fingerprint(self) -> str:
+        with self._lock:
+            config = self._config
+            payload = {
+                "default_model": config.default_model,
+                "default_goal": config.default_goal,
+                "cache": config.cache.model_dump(),
+                "models": [
+                    {
+                        "alias": spec.alias,
+                        "target": spec.target,
+                        "enabled": spec.enabled,
+                        "tier": spec.tier.value,
+                        "base_url": spec.base_url,
+                    }
+                    for spec in sorted(config.models.values(), key=lambda item: item.alias)
+                ],
+            }
+        blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
     def add_model(
         self,

@@ -15,7 +15,7 @@ from routeway.providers.openai_compat import (
     raise_for_http,
     resolve_api_key_env,
 )
-from routeway.types import ChatResult, Message, ModelSpec, StreamDelta, Usage
+from routeway.types import ChatResult, Message, ModelSpec, StreamDelta, ToolCall, Usage
 
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 DEFAULT_API_KEY_ENV = "ANTHROPIC_API_KEY"
@@ -89,12 +89,27 @@ def parse_anthropic_usage(data: Mapping[str, Any] | None) -> Usage:
 def parse_message_response(data: Mapping[str, Any]) -> ChatResult:
     blocks = data.get("content") or []
     texts: list[str] = []
+    tool_calls: list[ToolCall] = []
     if isinstance(blocks, list):
         for block in blocks:
-            if isinstance(block, dict) and block.get("type") == "text":
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
                 texts.append(str(block.get("text") or ""))
+            elif kind == "tool_use":
+                arguments = block.get("input")
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments or {})
+                tool_calls.append(
+                    ToolCall(
+                        id=str(block.get("id") or ""),
+                        name=str(block.get("name") or ""),
+                        arguments=arguments,
+                    )
+                )
     text = "".join(texts)
-    if not text.strip():
+    if not text.strip() and not tool_calls:
         raise ProviderError("empty content", retryable=True, kind="empty_response")
     raw_model = data.get("model")
     return ChatResult(
@@ -104,6 +119,7 @@ def parse_message_response(data: Mapping[str, Any]) -> ChatResult:
             data.get("usage") if isinstance(data.get("usage"), dict) else None
         ),
         raw=dict(data),
+        tool_calls=tool_calls,
     )
 
 

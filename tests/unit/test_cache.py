@@ -40,6 +40,10 @@ class FakeRedis:
         for key in keys:
             self.store.pop(key, None)
 
+    def keys(self, pattern: str) -> list[str]:
+        prefix = pattern.rstrip("*")
+        return [key for key in self.store if key.startswith(prefix)]
+
 
 def test_second_complete_is_cache_hit(example_config: RoutewayConfig) -> None:
     calls = {"n": 0}
@@ -136,7 +140,9 @@ def test_redis_backend_roundtrip() -> None:
     cache = RedisCache(fake, ttl_seconds=30)
     cache.set("k", {"text": "from-redis"})
     assert cache.get("k") == {"text": "from-redis"}
-    assert "k" in fake.store
+    assert any(key.endswith("k") for key in fake.store)
+    cache.clear()
+    assert cache.get("k") is None
 
 
 @pytest.mark.asyncio
