@@ -189,7 +189,7 @@ class OtlpSink:
             ) from exc
         self._provider = TracerProvider()
         if exporter is not None:
-            self._provider.add_span_processor(SimpleSpanProcessor(exporter))  # type: ignore[arg-type]
+            self._provider.add_span_processor(SimpleSpanProcessor(exporter))  # type: ignore[arg-type, unused-ignore]
         elif endpoint:
             try:
                 from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
