@@ -1,0 +1,96 @@
+# Set default_model to "auto" for heuristic routing, or any alias to pin everything.
+default_model: auto
+default_goal: cheapest
+
+decider:
+  model: deepinfra/Cloudflare/clef-flash  # or typesafe/jev with base_url + api_key_env
+  confidence_threshold: 0.75
+  max_input_tokens: 300
+  timeout_ms: 8000
+
+load_balancing:
+  strategy: weighted_round_robin  # or least_latency, least_in_flight
+  respect_rate_limits: true
+
+cache:
+  enabled: true
+  backend: memory  # or redis
+  max_entries: 1024
+  ttl_seconds: 3600
+  # redis_url_env: REDIS_URL
+
+budget:
+  hard_cap_usd: null
+  soft_cap_usd: null
+
+guardrails:
+  enabled: true
+  input: [prompt_injection, pii]
+  output: [empty_or_refusal, json_schema, pii]
+  redact_pii: true
+
+fallback:
+  enabled: true
+  max_retries: 2
+  retry_on: [timeout, rate_limit, server_error, empty_response, guardrail_fail]
+  escalate_weak_light_to_heavy: true
+  allow_fallback_when_pinned: true
+  circuit_breaker:
+    failure_threshold: 5
+    cooldown_seconds: 60
+
+models:
+  llama-light:
+    target: deepinfra/meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo
+    tier: light
+    weight: 1.0
+    fallback_to: [qwen-light, glm-heavy]
+    enabled: true
+    context_window: 128000
+    timeout_ms: 30000
+    api_key_env: DEEPINFRA_API_KEY
+    pricing:
+      input_per_mtok: 0.06
+      output_per_mtok: 0.06
+    capabilities: [chat, json]
+
+  qwen-light:
+    target: deepinfra/Qwen/Qwen4-35B-A3B
+    tier: light
+    weight: 0.5
+    fallback_to: [glm-heavy]
+    enabled: true
+    context_window: 128000
+    timeout_ms: 30000
+    api_key_env: DEEPINFRA_API_KEY
+    pricing:
+      input_per_mtok: 0.10
+      output_per_mtok: 0.30
+    capabilities: [chat, json]
+
+  glm-heavy:
+    target: deepinfra/zai-org/GLM-5.3
+    tier: heavy
+    weight: 1.0
+    fallback_to: [gpt-4.1]
+    enabled: true
+    context_window: 128000
+    timeout_ms: 60000
+    api_key_env: DEEPINFRA_API_KEY
+    pricing:
+      input_per_mtok: 0.50
+      output_per_mtok: 1.50
+    capabilities: [chat, json, tools]
+
+  gpt-4.1:
+    target: openai/gpt-4.1
+    tier: heavy
+    weight: 0.5
+    enabled: false  # Flip to true to take a model into rotation
+    context_window: 1047576
+    timeout_ms: 60000
+    api_key_env: OPENAI_API_KEY
+    pricing:
+      input_per_mtok: 2.00
+      output_per_mtok: 8.00
+    capabilities: [chat, json, tools]
